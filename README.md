@@ -4,7 +4,7 @@ A small text embedder built and trained in this repo. A text chunk goes in, one 
 
 The purpose is to find a useful embedding model under a tight budget: good enough retrieval, cheap CPU encoding, and a small shipped file. The project does this by training from scratch and comparing alternatives on the same data, rather than starting from MiniLM, BERT, or a distilled teacher.
 
-Commands for prepare, train, eval, and search are in [RUNBOOK.md](RUNBOOK.md). The full ranking is in [REPORT.md](REPORT.md).
+Commands for prepare, train, eval, and search are in [RUNBOOK.md](RUNBOOK.md). The research ranking is in [REPORT.md](REPORT.md). Production SKUs (Phase 2 follow-up) are in [PRODUCTION.md](PRODUCTION.md).
 
 ## Purpose
 
@@ -61,7 +61,11 @@ Each eval report records retrieval, CPU latency, and size.
 
 Rare recall is a harder Wikipedia query: one uncommon title word, same article. Cross-topic accuracy here is SciFact and NFCorpus, which are eval-only and outside the Wikipedia training domain.
 
-Checkpoint selection during training uses a small Wikipedia title sample. The ranking below uses the held-out test reports.
+Research training saved checkpoints on Wikipedia **title** val R@10. Production training uses **0.4× title + 0.6× rare** val score. The ranking below uses held-out **test** reports.
+
+## Research → production
+
+[REPORT.md](REPORT.md) records Phase 1: one change per run on 100k Wikipedia / 128 tokens, value score, and BM25 as ceiling. [PRODUCTION.md](PRODUCTION.md) defines Phase 2: three combined architectures on `data/prod-len256`, accuracy-first, with ternary ship for the default embedder and a hybrid retrieval SKU.
 
 ## Result
 
@@ -108,7 +112,8 @@ These numbers are one seed, one Wikipedia sample, and one machine. Use [REPORT.m
 - `src/mini_embed/train.py`: contrastive training and checkpoints
 - `src/mini_embed/eval.py`: Wikipedia, BEIR, BM25, latency, and sizes
 - `src/mini_embed/infer.py`: CPU encode and search
-- [REPORT.md](REPORT.md): model ranking and value score
+- [REPORT.md](REPORT.md): research ranking and value score
+- [PRODUCTION.md](PRODUCTION.md): production SKUs and pipeline (Phase 2)
 - [RUNBOOK.md](RUNBOOK.md): prepare, train, eval, and search
 
 ## License

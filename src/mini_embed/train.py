@@ -18,6 +18,16 @@ from mini_embed.tokenizer import ByteBPE, pad_batch
 
 log = get_logger("train")
 
+# Production checkpoint: title-only val picks Wikipedia title smoke; rare is harder in-domain signal.
+VAL_CHECKPOINT_TITLE_WEIGHT = 0.4
+VAL_CHECKPOINT_RARE_WEIGHT = 0.6
+
+
+def val_checkpoint_score(title_recall: float, rare_recall: float) -> float:
+    return (
+        VAL_CHECKPOINT_TITLE_WEIGHT * title_recall + VAL_CHECKPOINT_RARE_WEIGHT * rare_recall
+    )
+
 
 class PairDataset(Dataset):
     def __init__(self, rows: list[dict], tokenizer: ByteBPE, max_len: int):
@@ -318,6 +328,8 @@ def train(
 
     scaler = torch.amp.GradScaler("cuda", enabled=device == "cuda")
     best_recall = -1.0
+    best_rare_recall = -1.0
+    best_val_score = -1.0
     best_path = out_dir / "best"
     step = 0
     model.train()
@@ -402,13 +414,27 @@ def train(
                     cache=val_cache,
                     max_queries=val_queries,
                 )
-                log.info("val_recall@10=%.4f rare_recall@10=%.4f step=%s", recall, rare, step)
+                val_score = val_checkpoint_score(recall, rare)
+                log.info(
+                    "val_recall@10=%.4f rare_recall@10=%.4f val_score=%.4f step=%s",
+                    recall,
+                    rare,
+                    val_score,
+                    step,
+                )
                 _append_metrics(
                     metrics_path,
-                    {"step": step, "val_recall@10": recall, "rare_recall@10": rare},
+                    {
+                        "step": step,
+                        "val_recall@10": recall,
+                        "rare_recall@10": rare,
+                        "val_checkpoint_score": val_score,
+                    },
                 )
-                if recall >= best_recall:
+                if val_score >= best_val_score:
                     best_recall = recall
+                    best_rare_recall = rare
+                    best_val_score = val_score
                     save_checkpoint(
                         best_path,
                         model,
@@ -417,11 +443,18 @@ def train(
                             "stage": stage,
                             "val_recall@10": recall,
                             "rare_recall@10": rare,
+                            "val_checkpoint_score": val_score,
                             "step": step,
                             "seed": seed,
                         },
                     )
-                    log.info("saved best checkpoint %s recall=%.4f", best_path, recall)
+                    log.info(
+                        "saved best checkpoint %s val_score=%.4f title=%.4f rare=%.4f",
+                        best_path,
+                        val_score,
+                        recall,
+                        rare,
+                    )
                 model.train()
 
     last_path = out_dir / "last"
@@ -429,16 +462,29 @@ def train(
         last_path,
         model,
         tokenizer,
-        extra={"stage": stage, "val_recall@10": best_recall, "step": step, "seed": seed},
+        extra={
+            "stage": stage,
+            "val_recall@10": best_recall,
+            "rare_recall@10": best_rare_recall,
+            "val_checkpoint_score": best_val_score,
+            "step": step,
+            "seed": seed,
+        },
     )
     stats = {
         "best_recall@10": best_recall,
+        "best_rare_recall@10": best_rare_recall,
+        "best_val_checkpoint_score": best_val_score,
+        "val_checkpoint_title_weight": VAL_CHECKPOINT_TITLE_WEIGHT,
+        "val_checkpoint_rare_weight": VAL_CHECKPOINT_RARE_WEIGHT,
         "steps": step,
         "params": count_params(model),
         "seed": seed,
     }
     (out_dir / "train_stats.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
     manifest["best_recall@10"] = best_recall
+    manifest["best_rare_recall@10"] = best_rare_recall
+    manifest["best_val_checkpoint_score"] = best_val_score
     manifest["steps"] = step
     (out_dir / "run.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     log.info("finished steps=%s best_recall@10=%.4f last=%s", step, best_recall, last_path)

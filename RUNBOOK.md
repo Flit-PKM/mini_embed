@@ -1,6 +1,6 @@
 # Runbook
 
-Operational commands for `mini_embed`. Purpose, approach, and the summarized result are in [README.md](README.md). The full model ranking and value score are in [REPORT.md](REPORT.md).
+Operational commands for `mini_embed`. Purpose, approach, and the summarized result are in [README.md](README.md). The research ranking is in [REPORT.md](REPORT.md). **Production pipeline (Phase 2)** is in [PRODUCTION.md](PRODUCTION.md).
 
 ## Setup
 
@@ -50,9 +50,31 @@ uv run python -m mini_embed prepare --max-articles 200000 --out data/wiki200k
 
 BEIR (SciFact, NFCorpus, FiQA) is eval-only—never train on BEIR test queries. Default eval: SciFact + NFCorpus.
 
+## Production pipeline (Phase 2)
+
+Follow-up to the research ablation grid. See [PRODUCTION.md](PRODUCTION.md) for traceability, SKUs, and acceptance gates.
+
+```bash
+uv run python -m mini_embed prepare --max-articles 200000 --max-len 256 --out data/prod-len256
+
+uv run python -m mini_embed train --stage float --data data/prod-len256 \
+  --conv-stem --rel-pos --out artifacts/prod-standard --seed 42 --epochs 2 \
+  --optimizer adamw --weight-decay 0.01
+
+uv run python -m mini_embed train --stage ternary \
+  --init artifacts/prod-standard/best --data data/prod-len256 \
+  --conv-stem --rel-pos --out artifacts/prod-standard-ternary --max-steps STEPS
+
+uv run python -m mini_embed eval --ckpt artifacts/prod-standard-ternary/best \
+  --data data/prod-len256 --device cpu --beir scifact,nfcorpus \
+  --out artifacts/prod-standard-eval.json
+```
+
+Repeat for `prod-wide`, `prod-hybrid`, and ternary wide per PRODUCTION.md. Hybrid weight sweep: `uv run python scripts/prod_sparse_weight_sweep.py`.
+
 ## Train
 
-### Shipped comparison (seed 42)
+### Research / ablation grid (seed 42)
 
 ```bash
 uv run python -m mini_embed train --stage float --seed 42

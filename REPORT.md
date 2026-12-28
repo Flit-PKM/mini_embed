@@ -1,6 +1,10 @@
 # Model comparison report
 
-Seed 42, 100k-article Wikipedia sample, 924,604 training pairs. Scores come from the test eval reports in `artifacts/*-eval.json`. This is a single-seed comparison on one data snapshot, not a multi-seed study.
+## Research phase (Phase 1)
+
+This document is the **research-phase** report: single architectural changes on a shared harness, not the production ship list. Production SKUs and commands are in [PRODUCTION.md](PRODUCTION.md).
+
+Seed 42, 100k-article Wikipedia sample, 924,604 training pairs, **`max_len` 128**. Scores come from the test eval reports in `artifacts/*-eval.json`. This is a single-seed comparison on one data snapshot, not a multi-seed study.
 
 The question is which trained model returns the most retrieval for its cost, with accuracy weighted above speed and size. BM25 is the lexical reference. It is not given a value score, because the eval reports do not measure a comparable encode path or model bundle for it.
 
@@ -250,3 +254,28 @@ If hash remains the value leader, the first simplification to ship is dropping t
 - Other encoder runs: `artifacts/nosphere-eval.json`, `artifacts/wide-eval.json`, `artifacts/convstem-eval.json`, `artifacts/relpos-eval.json`, `artifacts/linear-eval.json`, `artifacts/conv-eval.json`, `artifacts/loops2-eval.json`, `artifacts/matryoshka-eval.json`, `artifacts/sparse-eval.json`, `artifacts/float-adamw-eval.json`, `artifacts/asymmetric-eval.json`, `artifacts/float-bs256-eval.json`, `artifacts/hash-eval.json`, `artifacts/float-no-rare-eval.json`, `artifacts/float-queue-eval.json`, `artifacts/untrained-eval.json`
 - Retrieval variants: `artifacts/float-int8-eval.json`, `artifacts/float-binary-eval.json`, `artifacts/sparse-hybrid-eval.json`
 - BM25 BEIR cache: `data/bm25_beir_scifact.json`, `data/bm25_beir_nfcorpus.json`
+
+## Production follow-up (Phase 2)
+
+Phase 2 trains **three SKUs** on `data/prod-len256` (200k articles, `max_len` 256) using **combinations** justified by the research ranking above. Full pipeline, traceability, and acceptance gates: [PRODUCTION.md](PRODUCTION.md).
+
+| SKU | Architecture | Ship |
+| --- | --- | --- |
+| prod-standard | conv-stem + rel-pos | ternary bundle when QAT passes tolerance |
+| prod-wide | wide + conv-stem + rel-pos | ternary or float |
+| prod-hybrid | conv-stem + rel-pos + sparse | float + hybrid index (`sparse-weight`) |
+
+Hypotheses and research baselines are listed in PRODUCTION.md. After production evals complete, the table below compares **test** metrics on prod data vs the best **research** single-run baselines (different truncation: 128 vs 256).
+
+| model | phase | title R@10 | rare R@10 | SciFact | NFCorpus | accuracy | value | encode p50 ms | ship |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| conv-stem (research) | 1 | 0.952 | 0.724 | 0.285 | 0.159 | 0.569 | 1.07 | 1.69 | 21.2M |
+| wide (research) | 1 | 0.931 | 0.673 | 0.333 | 0.167 | 0.556 | 0.55 | 2.82 | 45.9M |
+| sparse hybrid @0.3 (research) | 1 | 0.954 | 0.748 | 0.360 | 0.173 | — | — | 1.59 | 21.2M |
+| prod-standard-ternary | 2 | 0.964 | 0.782 | 0.347 | 0.164 | 0.608 | 1.00 | 1.82 | 5.38M |
+| prod-wide-ternary | 2 | 0.971 | 0.807 | 0.356 | 0.165 | 0.621 | 0.52 | 3.23 | 11.5M |
+| prod-hybrid (hybrid @0.3) | 2 | 0.968 | 0.815 | 0.377 | 0.164 | 0.628 | 0.49 | 2.05 | 21.4M |
+
+Prod test evals on `data/prod-len256`, `max_len` 256. Reports: `artifacts/prod-standard-eval.json`, `artifacts/prod-wide-eval.json`, `artifacts/prod-hybrid-eval.json`. **Value** normalized to prod-standard-ternary = 1.00 (same accuracy formula; rare counted twice).
+
+**Phase 2 hypotheses (seed 42):** conv-stem + rel-pos on prod data beats research conv-stem on title/rare/accuracy (0.569 → **0.608** weighted accuracy). BEIR SciFact improved vs research wide (0.333 → **0.356**); NFCorpus flat (~0.165). prod-hybrid beats research sparse hybrid on rare (0.748 → **0.815**) and SciFact (0.360 → **0.377**). Ternary on combined encoders stayed within ~2 pt of float on val. BM25 still leads Wikipedia rare and BEIR at len 256.
