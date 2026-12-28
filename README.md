@@ -65,7 +65,7 @@ Research training saved checkpoints on Wikipedia **title** val R@10. Production 
 
 ## Research → production
 
-[REPORT.md](REPORT.md) records Phase 1: one change per run on 100k Wikipedia / 128 tokens, value score, and BM25 as ceiling. [PRODUCTION.md](PRODUCTION.md) defines Phase 2: three combined architectures on `data/prod-len256`, accuracy-first, with ternary ship for the default embedder and a hybrid retrieval SKU.
+[REPORT.md](REPORT.md) records Phase 1: one change per run on 100k Wikipedia / 128 tokens, value score, and BM25 as ceiling. [PRODUCTION.md](PRODUCTION.md) defines Phase 2 pipeline commands. [PRODUCTION_REPORT.md](PRODUCTION_REPORT.md) is the Phase 2 eval write-up (same structure as the research report).
 
 ## Result
 
@@ -92,7 +92,7 @@ If the choice is the highest value score, hash wins on this seed. If the choice 
 
 Do not treat the current dense models as a substitute for lexical search. BM25 still leads Wikipedia and both BEIR sets. The useful next step is better rare-token and BEIR retrieval, not another small Wikipedia title gain.
 
-These numbers are one seed, one Wikipedia sample, and one machine. Use [REPORT.md](REPORT.md) for the method descriptions, full ranking, value-score definition, larger-data projections, retrieval variants, and the untested hybrid, combination, and simplification shortlist.
+These numbers are one seed, one Wikipedia sample, and one machine. Use [REPORT.md](REPORT.md) for the research grid and [PRODUCTION_REPORT.md](PRODUCTION_REPORT.md) for Phase 2 production results.
 
 ## Limits, projections, and bottlenecks
 
@@ -113,6 +113,7 @@ These numbers are one seed, one Wikipedia sample, and one machine. Use [REPORT.m
 - `src/mini_embed/eval.py`: Wikipedia, BEIR, BM25, latency, and sizes
 - `src/mini_embed/infer.py`: CPU encode and search
 - [REPORT.md](REPORT.md): research ranking and value score
+- [PRODUCTION_REPORT.md](PRODUCTION_REPORT.md): production eval report (Phase 2)
 - [PRODUCTION.md](PRODUCTION.md): production SKUs and pipeline (Phase 2)
 - [RUNBOOK.md](RUNBOOK.md): prepare, train, eval, and search
 

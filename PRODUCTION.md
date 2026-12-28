@@ -5,6 +5,7 @@ Phase 2 follow-up to the **research comparison** in [REPORT.md](REPORT.md). Phas
 | Doc | Role |
 | --- | --- |
 | [REPORT.md](REPORT.md) | Research phase: rankings, value score, baselines |
+| [PRODUCTION_REPORT.md](PRODUCTION_REPORT.md) | Production phase: eval rankings and conclusions |
 | [PRODUCTION.md](PRODUCTION.md) | What we ship: SKUs, pipeline, gates |
 | [RUNBOOK.md](RUNBOOK.md) | Commands (research grid + production pipeline) |
 | [README.md](README.md) | Project overview |

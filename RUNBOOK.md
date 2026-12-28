@@ -1,6 +1,6 @@
 # Runbook
 
-Operational commands for `mini_embed`. Purpose, approach, and the summarized result are in [README.md](README.md). The research ranking is in [REPORT.md](REPORT.md). **Production pipeline (Phase 2)** is in [PRODUCTION.md](PRODUCTION.md).
+Operational commands for `mini_embed`. Purpose, approach, and the summarized result are in [README.md](README.md). The research ranking is in [REPORT.md](REPORT.md). **Production eval report:** [PRODUCTION_REPORT.md](PRODUCTION_REPORT.md). **Production pipeline:** [PRODUCTION.md](PRODUCTION.md).
 
 ## Setup
 
