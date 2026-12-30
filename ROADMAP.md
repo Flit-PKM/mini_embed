@@ -8,7 +8,7 @@ The plan from the finished Phase 1 research to a shipped embedding model.
 Phase 1      test one building block at a time          (done)
 Phase 1.1    combine the good blocks into 8 models      (in progress)
 Shortlist    keep the best 3–4 of those models
-Phase 2      tune each finalist cheaply, then confirm on ~2M pairs
+Phase 2      tune each finalist cheaply (incl. JEPA pretrain), then confirm on ~2M pairs
 Lock         pick the finalist with the highest ceiling
 Scale        retrain that one on ~4–5M pairs and longer text
 Ship         export the bundle and check it end to end
@@ -69,7 +69,11 @@ Add one control run before choosing: the same fixed base with the default attent
 
 Freeze each finalist's architecture. Then improve how that specific model is trained and served. Give every finalist the same tuning budget so the comparison stays fair. Keep runs in their own folder, for example `artifacts/phase2/<finalist>/`.
 
-Work in two passes so most of the tuning happens on the cheaper dataset.
+Most of the tuning happens on the cheaper dataset. The JEPA comparison below is part of that screening, on the same harness.
+
+### 2-jepa. JEPA pretrain comparison (same harness)
+
+On the Phase 1.1 winner and the shortlisted finalists, compare contrastive-only training with a JEPA pretrain stage. Spec, loss, and E1–E6: [JEPA.md](JEPA.md). Proposed `pretrain` reuses `SphereEncoder` as the context encoder (EMA target), then existing `train --init` runs InfoNCE (negative queue optional; `queue_size` defaults to 0). Judge on the same `data/` @128 harness as Phase 1.1: SciFact / NFCorpus nDCG@10, Wikipedia title and rare R@10, composite accuracy, BM25 on the scoreboard. Hyperparameters in the spec are starting points. Carry a winning JEPA recipe into 2b with the rest of the screened settings.
 
 ### 2a. Screen training settings on `data/`
 
