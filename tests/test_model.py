@@ -25,7 +25,11 @@ def test_sphere_block_norms_and_unit_outputs():
     cfg = ModelConfig(vocab_size=512, dim=32, n_layers=2, n_heads=4, ffn_dim=64, max_len=16)
     model = SphereEncoder(cfg)
     ids, mask = _batch(cfg)
-    h = model.tok(ids) + model.pos(torch.arange(ids.size(1)).unsqueeze(0))
+    seq = ids.size(1)
+    pos_idx = torch.arange(seq).unsqueeze(0)
+    h = model.tok(ids)
+    if model.pos is not None:
+        h = h + model.pos(pos_idx)
     h = l2norm(h)
     pad = mask
     for block in model.blocks:
@@ -120,3 +124,29 @@ def test_packed_ternary_cpu_load(tmp_path):
         assert all(m.packed for m in gpu.modules() if isinstance(m, TernaryLinear))
         gpu_out = gpu(ids.to("cuda"), mask.to("cuda")).cpu()
         assert torch.allclose(out, gpu_out, atol=1e-4)
+
+
+def test_phase1_building_blocks_unit_outputs():
+    tiny = dict(vocab_size=512, dim=32, n_layers=2, n_heads=4, ffn_dim=64, max_len=16)
+    ids, mask = _batch(ModelConfig(**tiny))
+    variants = [
+        ModelConfig(**tiny, pos_kind="rope"),
+        ModelConfig(**tiny, pos_kind="alibi"),
+        ModelConfig(**tiny, pool="cls"),
+        ModelConfig(**tiny, swiglu=True),
+        ModelConfig(**tiny, no_ffn=True),
+        ModelConfig(**tiny, mixer="conv", conv_kernel=5),
+        ModelConfig(
+            **tiny,
+            mixer="conv",
+            rel_pos=True,
+            conv_stem=True,
+            pool="attn",
+            swiglu=True,
+        ),
+        ModelConfig(**tiny, mixer="linear", rel_pos=True, conv_stem=True, pool="attn"),
+    ]
+    for cfg in variants:
+        model = SphereEncoder(cfg)
+        out = model(ids, mask)
+        assert torch.allclose(out.norm(dim=-1), torch.ones(3), atol=1e-4)

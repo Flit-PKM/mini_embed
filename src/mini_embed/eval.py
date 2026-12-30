@@ -559,6 +559,25 @@ def artifact_bytes(ckpt: Path) -> dict[str, int]:
     return out
 
 
+def eval_harness_metadata(data_dir: Path, max_len: int) -> dict:
+    """Snapshot identity for cross-run comparability (see PHASES.md)."""
+    manifest_path = data_dir / "manifest.json"
+    harness: dict = {
+        "data_dir": str(data_dir),
+        "max_len": max_len,
+    }
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        harness["max_articles"] = manifest.get("max_articles")
+        counts = manifest.get("counts") or {}
+        harness["train_pairs"] = counts.get("train_pairs")
+        files = manifest.get("files") or {}
+        for key in ("test_chunks", "wiki_eval", "tokenizer"):
+            if key in files:
+                harness[f"{key}_sha256"] = files[key].get("sha256")
+    return harness
+
+
 def run_eval(
     ckpt: Path,
     data_dir: Path,
@@ -594,6 +613,7 @@ def run_eval(
         "model_id": embedder.model_id,
         "ckpt": str(ckpt),
         "encode_device": encode_device,
+        "harness": eval_harness_metadata(data_dir, embedder.max_len),
     }
     index_kwargs = {
         "index_dtype": index_dtype,

@@ -9,7 +9,14 @@ from torch import nn
 
 from mini_embed.config import ModelConfig
 from mini_embed.log import get_logger
-from mini_embed.model import DualEncoder, SphereEncoder, TernaryLinear, build_model, ternarize
+from mini_embed.model import (
+    DualEncoder,
+    SphereEncoder,
+    TernaryLinear,
+    build_model,
+    checkpoint_state_dict,
+    ternarize,
+)
 from mini_embed.tokenizer import ByteBPE
 
 log = get_logger("checkpoint")
@@ -23,7 +30,7 @@ def save_checkpoint(
 ) -> None:
     path.mkdir(parents=True, exist_ok=True)
     tokenizer.save(path / "tokenizer.json")
-    torch.save(model.state_dict(), path / "weights.pt")
+    torch.save(checkpoint_state_dict(model), path / "weights.pt")
     cfg = model.cfg.to_dict()
     model_id = _model_id(cfg, tokenizer, path / "weights.pt")
     meta = {
@@ -46,7 +53,7 @@ def load_model(
     tokenizer = ByteBPE.load(path / "tokenizer.json")
     model = build_model(cfg)
     state = torch.load(path / "weights.pt", map_location="cpu", weights_only=True)
-    model.load_state_dict(state)
+    model.load_state_dict(state, strict=False)
     did_pack = False
     if cfg.ternary:
         ternary_path = path / "ternary.pt"

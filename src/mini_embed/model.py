@@ -61,6 +61,75 @@ def make_linear(in_f: int, out_f: int, ternary: bool) -> nn.Module:
     return nn.Linear(in_f, out_f, bias=False)
 
 
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def build_rope_cache(max_len: int, head_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+    half = head_dim // 2
+    inv_freq = 1.0 / (10000 ** (torch.arange(0, half, dtype=torch.float32) / half))
+    t = torch.arange(max_len, dtype=torch.float32)
+    freqs = torch.outer(t, inv_freq)
+    emb = torch.cat((freqs, freqs), dim=-1)
+    return emb.cos()[None, None, :, :], emb.sin()[None, None, :, :]
+
+
+def apply_rope_cached(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, seq: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    c = cos[..., :seq, :].to(dtype=q.dtype, device=q.device)
+    s = sin[..., :seq, :].to(dtype=q.dtype, device=q.device)
+    return q * c + _rotate_half(q) * s, k * c + _rotate_half(k) * s
+
+
+def _alibi_slopes(n_heads: int) -> torch.Tensor:
+    slopes = [2 ** (-8.0 * (i + 1) / n_heads) for i in range(n_heads)]
+    return torch.tensor(slopes, dtype=torch.float32)
+
+
+def build_alibi_bias(max_len: int, n_heads: int) -> torch.Tensor:
+    pos = torch.arange(max_len, dtype=torch.float32)
+    dist = (pos[None, :] - pos[:, None]).abs()
+    slopes = _alibi_slopes(n_heads).view(n_heads, 1, 1)
+    return (dist.unsqueeze(0) * (-slopes)).unsqueeze(0)
+
+
+def build_rel_pos_index(max_len: int) -> torch.Tensor:
+    pos = torch.arange(max_len)
+    rel = (pos[:, None] - pos[None, :]).clamp(-max_len + 1, max_len - 1)
+    return (rel + (max_len - 1)).to(torch.long)
+
+
+class SequenceRelPosBias(nn.Module):
+    """Relative position signal for non-attention mixers (mean pooled pair bias per token)."""
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.rel_bias = nn.Embedding(2 * cfg.max_len - 1, cfg.dim)
+        self.register_buffer(
+            "rel_pos_idx", build_rel_pos_index(cfg.max_len), persistent=False
+        )
+
+    def forward(self, h: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
+        seq = h.size(1)
+        idx = self.rel_pos_idx[:seq, :seq]
+        pair = self.rel_bias(idx)
+        key_mask = pad_mask.to(dtype=h.dtype)
+        weighted = pair.unsqueeze(0) * key_mask.unsqueeze(1).unsqueeze(-1)
+        denom = key_mask.sum(dim=-1, keepdim=True).clamp_min(1.0).unsqueeze(-1)
+        return h + weighted.sum(dim=2) / denom
+
+
+def _masked_depthwise_conv(
+    h: torch.Tensor, pad_mask: torch.Tensor, conv: nn.Conv1d
+) -> torch.Tensor:
+    mask = pad_mask.unsqueeze(-1).to(dtype=h.dtype)
+    h = h * mask
+    y = conv(h.transpose(1, 2)).transpose(1, 2)
+    return y * mask
+
+
 class SelfAttention(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -68,11 +137,39 @@ class SelfAttention(nn.Module):
             raise ValueError("dim must be divisible by n_heads")
         self.n_heads = cfg.n_heads
         self.head_dim = cfg.dim // cfg.n_heads
+        self.max_len = cfg.max_len
         self.rel_pos = cfg.rel_pos
+        self.pos_kind = cfg.pos_kind
         self.qkv = make_linear(cfg.dim, 3 * cfg.dim, cfg.ternary)
         self.proj = make_linear(cfg.dim, cfg.dim, cfg.ternary)
+        if cfg.qk_norm:
+            self.q_norm = RMSNorm(self.head_dim)
+            self.k_norm = RMSNorm(self.head_dim)
+        else:
+            self.q_norm = None
+            self.k_norm = None
         if cfg.rel_pos:
             self.rel_bias = nn.Embedding(2 * cfg.max_len - 1, cfg.n_heads)
+            self.register_buffer(
+                "rel_pos_idx", build_rel_pos_index(cfg.max_len), persistent=False
+            )
+        else:
+            self.rel_bias = None
+            self.rel_pos_idx = None
+        if cfg.pos_kind == "rope":
+            cos, sin = build_rope_cache(cfg.max_len, self.head_dim)
+            self.register_buffer("rope_cos", cos, persistent=False)
+            self.register_buffer("rope_sin", sin, persistent=False)
+        if cfg.pos_kind == "alibi":
+            bias = build_alibi_bias(cfg.max_len, cfg.n_heads)
+            self.register_buffer("alibi_bias", bias, persistent=False)
+
+    def _norm_qk(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.q_norm is None:
+            return q, k
+        q = self.q_norm(q.transpose(1, 2)).transpose(1, 2)
+        k = self.k_norm(k.transpose(1, 2)).transpose(1, 2)
+        return q, k
 
     def forward(self, x: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
         bsz, seq, dim = x.shape
@@ -81,23 +178,24 @@ class SelfAttention(nn.Module):
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
+        if self.pos_kind == "rope":
+            q, k = apply_rope_cached(q, k, self.rope_cos, self.rope_sin, seq)
+        q, k = self._norm_qk(q, k)
         if self.rel_pos:
-            attn_mask = self._rel_mask(seq, pad_mask, x.dtype)
+            idx = self.rel_pos_idx[:seq, :seq]
+            attn_mask = self.rel_bias(idx).permute(2, 0, 1).unsqueeze(0).to(dtype=x.dtype)
+        elif self.pos_kind == "alibi":
+            attn_mask = self.alibi_bias[:, :, :seq, :seq].to(dtype=x.dtype)
         else:
-            # SDPA boolean mask: True means "do not attend".
-            attn_mask = ~pad_mask[:, None, None, :].to(dtype=torch.bool)
+            bool_mask = ~pad_mask[:, None, None, :].to(dtype=torch.bool)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=bool_mask)
+            out = out.transpose(1, 2).contiguous().view(bsz, seq, dim)
+            return self.proj(out)
+        pad = pad_mask[:, None, None, :].to(dtype=torch.bool)
+        attn_mask = attn_mask.masked_fill(~pad, torch.finfo(x.dtype).min)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         out = out.transpose(1, 2).contiguous().view(bsz, seq, dim)
         return self.proj(out)
-
-    def _rel_mask(self, seq: int, pad_mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-        device = pad_mask.device
-        pos = torch.arange(seq, device=device)
-        rel = (pos[:, None] - pos[None, :]).clamp(-seq + 1, seq - 1)
-        rel = rel + (self.rel_bias.num_embeddings // 2)
-        bias = self.rel_bias(rel).permute(2, 0, 1).unsqueeze(0).to(dtype=dtype)
-        pad = pad_mask[:, None, None, :].to(dtype=torch.bool)
-        return bias.masked_fill(~pad, torch.finfo(dtype).min)
 
 
 class LinearAttention(nn.Module):
@@ -114,8 +212,13 @@ class LinearAttention(nn.Module):
         bsz, seq, dim = x.shape
         qkv = self.qkv(x).view(bsz, seq, 3, self.n_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
-        q = (F.elu(q) + 1).transpose(1, 2)
-        k = (F.elu(k) + 1).transpose(1, 2)
+        q = F.elu(q) + 1
+        k = F.elu(k) + 1
+        mask = pad_mask[:, :, None, None].to(dtype=q.dtype)
+        q = q * mask
+        k = k * mask
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
         v = v.transpose(1, 2)
         mask = pad_mask[:, None, :, None].to(dtype=q.dtype)
         k = k * mask
@@ -131,13 +234,14 @@ class LinearAttention(nn.Module):
 class ConvMixer(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
-        self.dw = nn.Conv1d(cfg.dim, cfg.dim, kernel_size=3, padding=1, groups=cfg.dim)
+        k = cfg.conv_kernel
+        pad = k // 2
+        self.dw = nn.Conv1d(cfg.dim, cfg.dim, kernel_size=k, padding=pad, groups=cfg.dim)
         self.pw = make_linear(cfg.dim, cfg.dim, cfg.ternary)
 
     def forward(self, x: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
         mask = pad_mask.unsqueeze(-1).to(dtype=x.dtype)
-        h = (x * mask).transpose(1, 2)
-        h = self.dw(h).transpose(1, 2)
+        h = _masked_depthwise_conv(x, pad_mask, self.dw)
         return self.pw(F.gelu(h)) * mask
 
 
@@ -149,6 +253,21 @@ class MLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.proj(F.gelu(self.fc(x)))
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.gate = make_linear(cfg.dim, cfg.ffn_dim, cfg.ternary)
+        self.up = make_linear(cfg.dim, cfg.ffn_dim, cfg.ternary)
+        self.proj = make_linear(cfg.ffn_dim, cfg.dim, cfg.ternary)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.proj(F.silu(self.gate(x)) * self.up(x))
+
+
+def make_ffn(cfg: ModelConfig) -> nn.Module:
+    return SwiGLU(cfg) if cfg.swiglu else MLP(cfg)
 
 
 def make_token_mixer(cfg: ModelConfig) -> nn.Module:
@@ -163,14 +282,17 @@ class SphereBlock(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.sphere = cfg.sphere
+        self.no_ffn = cfg.no_ffn
         self.attn = make_token_mixer(cfg)
-        self.mlp = MLP(cfg)
+        self.mlp = None if cfg.no_ffn else make_ffn(cfg)
         if cfg.sphere:
             self.alpha_attn = nn.Parameter(torch.full((cfg.dim,), 0.1))
-            self.alpha_mlp = nn.Parameter(torch.full((cfg.dim,), 0.1))
+            if not cfg.no_ffn:
+                self.alpha_mlp = nn.Parameter(torch.full((cfg.dim,), 0.1))
         else:
             self.norm1 = RMSNorm(cfg.dim)
-            self.norm2 = RMSNorm(cfg.dim)
+            if not cfg.no_ffn:
+                self.norm2 = RMSNorm(cfg.dim)
 
     def _mix(self, h: torch.Tensor, proposal: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
         direction = l2norm(proposal)
@@ -180,10 +302,12 @@ class SphereBlock(nn.Module):
     def forward(self, h: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
         if self.sphere:
             h = self._mix(h, self.attn(h, pad_mask), self.alpha_attn)
-            h = self._mix(h, self.mlp(h), self.alpha_mlp)
+            if self.mlp is not None:
+                h = self._mix(h, self.mlp(h), self.alpha_mlp)
             return h
         h = h + self.attn(self.norm1(h), pad_mask)
-        h = h + self.mlp(self.norm2(h))
+        if self.mlp is not None:
+            h = h + self.mlp(self.norm2(h))
         return h
 
 
@@ -191,41 +315,96 @@ class SphereEncoder(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.cfg = cfg
-        self.tok = nn.Embedding(cfg.vocab_size, cfg.dim, padding_idx=cfg.pad_id)
-        self.pos = nn.Embedding(cfg.max_len, cfg.dim)
-        n_blocks = 0 if cfg.mixer == "hash" else cfg.n_layers
-        self.blocks = nn.ModuleList(SphereBlock(cfg) for _ in range(n_blocks))
-        if cfg.mixer == "hash":
+        is_hash = cfg.mixer == "hash"
+        if is_hash:
+            self._tok = None
+            self.pos = None
             self.hash_embed = nn.Embedding(cfg.vocab_size, cfg.dim, padding_idx=cfg.pad_id)
             nn.init.normal_(self.hash_embed.weight, std=cfg.dim**-0.5)
-        if cfg.conv_stem and cfg.mixer != "hash":
-            self.stem = nn.Conv1d(cfg.dim, cfg.dim, kernel_size=3, padding=1, groups=cfg.dim)
+        else:
+            self._tok = nn.Embedding(cfg.vocab_size, cfg.dim, padding_idx=cfg.pad_id)
+            if cfg.pos_kind == "learned":
+                self.pos = nn.Embedding(cfg.max_len, cfg.dim)
+            else:
+                self.pos = None
+        n_blocks = 0 if is_hash else cfg.n_layers
+        self.blocks = nn.ModuleList(SphereBlock(cfg) for _ in range(n_blocks))
+        if cfg.conv_stem and not is_hash:
+            k = cfg.conv_kernel
+            self.stem = nn.Conv1d(cfg.dim, cfg.dim, kernel_size=k, padding=k // 2, groups=cfg.dim)
+        else:
+            self.stem = None
+        self.seq_rel_pos: SequenceRelPosBias | None = None
+        if cfg.rel_pos and cfg.mixer != "attn" and not is_hash:
+            self.seq_rel_pos = SequenceRelPosBias(cfg)
         if cfg.sparse:
             self.sparse_proj = nn.Linear(cfg.dim, 1)
-        nn.init.normal_(self.tok.weight, std=cfg.dim**-0.5)
-        nn.init.normal_(self.pos.weight, std=cfg.dim**-0.5)
-        with torch.no_grad():
-            self.tok.weight[cfg.pad_id].zero_()
-            if cfg.mixer == "hash":
+        if cfg.pool == "cls":
+            self.cls_token = nn.Parameter(torch.zeros(1, 1, cfg.dim))
+            nn.init.normal_(self.cls_token, std=cfg.dim**-0.5)
+        if cfg.pool == "attn":
+            self.pool_query = nn.Parameter(torch.zeros(cfg.dim))
+        if is_hash:
+            with torch.no_grad():
                 self.hash_embed.weight[cfg.pad_id].zero_()
+        else:
+            assert self._tok is not None
+            nn.init.normal_(self._tok.weight, std=cfg.dim**-0.5)
+            if self.pos is not None:
+                nn.init.normal_(self.pos.weight, std=cfg.dim**-0.5)
+            with torch.no_grad():
+                self._tok.weight[cfg.pad_id].zero_()
 
-    def token_states(self, input_ids: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
+    @property
+    def tok(self) -> nn.Embedding:
+        if self.cfg.mixer == "hash":
+            return self.hash_embed
+        assert self._tok is not None
+        return self._tok
+
+    @property
+    def embedding(self) -> nn.Embedding:
+        return self.tok
+
+    def _maybe_prepend_cls(
+        self,
+        h: torch.Tensor,
+        pad_mask: torch.Tensor,
+        input_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.cfg.pool != "cls":
+            return h, pad_mask, input_ids
+        bsz = h.size(0)
+        cls = l2norm(self.cls_token).expand(bsz, 1, -1)
+        h = torch.cat([cls, h[:, :-1, :]], dim=1)
+        pad_mask = torch.cat([pad_mask.new_ones(bsz, 1), pad_mask[:, :-1]], dim=1)
+        pad_tok = input_ids.new_full((bsz, 1), self.cfg.pad_id)
+        input_ids = torch.cat([pad_tok, input_ids[:, :-1]], dim=1)
+        return h, pad_mask, input_ids
+
+    def token_states(
+        self, input_ids: torch.Tensor, pad_mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq = input_ids.shape
         if seq > self.cfg.max_len:
             raise ValueError(f"sequence length {seq} exceeds max_len {self.cfg.max_len}")
         if self.cfg.mixer == "hash":
-            return self._hash_states(input_ids, pad_mask)
+            return self._hash_states(input_ids, pad_mask), pad_mask, input_ids
         pos = torch.arange(seq, device=input_ids.device).unsqueeze(0).expand(bsz, seq)
-        h = self.tok(input_ids) + self.pos(pos)
-        if self.cfg.conv_stem:
-            mask = pad_mask.unsqueeze(-1).to(dtype=h.dtype)
-            h = h + self.stem((h * mask).transpose(1, 2)).transpose(1, 2)
+        h = self.tok(input_ids)
+        if self.pos is not None:
+            h = h + self.pos(pos)
+        if self.seq_rel_pos is not None:
+            h = self.seq_rel_pos(h, pad_mask)
+        if self.stem is not None:
+            h = h + _masked_depthwise_conv(h, pad_mask, self.stem)
         if self.cfg.sphere:
             h = l2norm(h)
+        h, pad_mask, input_ids = self._maybe_prepend_cls(h, pad_mask, input_ids)
         for _ in range(self.cfg.n_loops):
             for block in self.blocks:
                 h = block(h, pad_mask)
-        return h
+        return h, pad_mask, input_ids
 
     def _hash_states(self, input_ids: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
         buckets = input_ids.clamp_min(0) % self.cfg.vocab_size
@@ -239,7 +418,30 @@ class SphereEncoder(nn.Module):
         return h * mask
 
     def pool(self, h: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
+        mode = self.cfg.pool
         mask = pad_mask.unsqueeze(-1).to(dtype=h.dtype)
+        if mode == "cls":
+            return l2norm(h[:, 0])
+        if mode == "max":
+            neg_inf = torch.finfo(h.dtype).min
+            masked = h.masked_fill(~pad_mask.unsqueeze(-1).bool(), neg_inf)
+            return l2norm(masked.max(dim=1).values)
+        if mode == "first_last":
+            bsz = h.size(0)
+            first = h[:, 0]
+            last_idx = pad_mask.sum(dim=1).clamp_min(1) - 1
+            last = h[torch.arange(bsz, device=h.device), last_idx]
+            return l2norm(0.5 * (first + last))
+        if mode == "attn":
+            masked_h = h * mask
+            denom = mask.sum(dim=1).clamp_min(1.0)
+            mean = masked_h.sum(dim=1) / denom
+            q = self.pool_query + mean.detach()
+            scores = (h * q.unsqueeze(1)).sum(dim=-1)
+            scores = scores.masked_fill(~pad_mask.bool(), torch.finfo(h.dtype).min)
+            weights = torch.softmax(scores, dim=-1).unsqueeze(-1)
+            pooled = (h * weights).sum(dim=1)
+            return l2norm(pooled)
         pooled = (h * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
         return l2norm(pooled)
 
@@ -258,14 +460,14 @@ class SphereEncoder(nn.Module):
         role: str = "doc",
     ) -> torch.Tensor:
         del role
-        h = self.token_states(input_ids, pad_mask)
+        h, pad_mask, _ = self.token_states(input_ids, pad_mask)
         return self.pool(h, pad_mask)
 
     def encode_sparse(
         self, input_ids: torch.Tensor, pad_mask: torch.Tensor, role: str = "doc"
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del role
-        h = self.token_states(input_ids, pad_mask)
+        h, pad_mask, input_ids = self.token_states(input_ids, pad_mask)
         dense = self.pool(h, pad_mask)
         if not self.cfg.sparse:
             sparse = dense.new_zeros(dense.size(0), self.cfg.vocab_size)
@@ -286,7 +488,7 @@ class DualEncoder(nn.Module):
 
     @property
     def tok(self) -> nn.Embedding:
-        return self.query_encoder.tok
+        return self.query_encoder.embedding
 
     def _tower(self, role: str) -> SphereEncoder:
         return self.query_encoder if role == "query" else self.doc_encoder
@@ -314,6 +516,21 @@ def build_model(cfg: ModelConfig) -> SphereEncoder | DualEncoder:
     if cfg.asymmetric:
         return DualEncoder(cfg)
     return SphereEncoder(cfg)
+
+
+def checkpoint_state_dict(model: SphereEncoder | DualEncoder) -> dict[str, torch.Tensor]:
+    """State dict for disk; hash models omit unused transformer embeddings."""
+    state = model.state_dict()
+    if isinstance(model, DualEncoder):
+        return state
+
+    def _strip(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        if model.cfg.mixer != "hash":
+            return sd
+        drop = ("tok.", "pos.")
+        return {k: v for k, v in sd.items() if not any(k.startswith(p) for p in drop)}
+
+    return _strip(state)
 
 
 def _swap_linears(module: nn.Module, ternary: bool) -> None:

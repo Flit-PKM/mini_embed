@@ -1,6 +1,6 @@
 # Runbook
 
-Operational commands for `mini_embed`. Purpose, approach, and the summarized result are in [README.md](README.md). The research ranking is in [REPORT.md](REPORT.md). **Production eval report:** [PRODUCTION_REPORT.md](PRODUCTION_REPORT.md). **Production pipeline:** [PRODUCTION.md](PRODUCTION.md).
+[PHASES.md](PHASES.md) · [REPORT.md](REPORT.md) · [SCALE.md](SCALE.md)
 
 ## Setup
 
@@ -8,201 +8,172 @@ Operational commands for `mini_embed`. Purpose, approach, and the summarized res
 uv sync --extra dev
 ```
 
-Training uses a local NVIDIA GPU when CUDA is available. Interactive `encode` / `index` / `search` stay on CPU. Float eval accuracy encode uses CUDA when available. Ternary eval defaults to CPU packed load (ship path). Latency probes are always CPU.
+GPU for training; ship rankings use `eval --device cpu`. Latency in eval reports is always CPU.
 
-Default logs:
-
-- `prepare` → `data/prepare.log`
-- `train` → `artifacts/<run>/train.log`
-- `eval` → `<out>.log` (e.g. `artifacts/float-eval.log`)
-- `index` → `<index-dir>/index.log`
+## Local shift-left (no CI)
 
 ```bash
-uv run python -m mini_embed train --stage float --log-level DEBUG
-uv run python -m mini_embed search --ckpt artifacts/ternary/best --index artifacts/index --query "unit sphere embeddings"
+./scripts/check.sh          # ruff + pytest (~10s; includes CPU smoke per grid arch)
+./scripts/preflight.sh      # check.sh + smoke_phase1_grid.sh on data/ when prepared
 ```
 
-Python: `mini_embed.log.setup_logging()`
+Before a long grid: `preflight.sh` or at least `check.sh`. `train_phase1_grid.sh` still runs a GPU smoke before each train.
+
+Optional shell aliases:
+
+```bash
+alias me-check='cd ~/programming/mini_embed && ./scripts/check.sh'
+alias me-preflight='cd ~/programming/mini_embed && ./scripts/preflight.sh'
+```
+
+Ternary path smoke: `uv run python -m mini_embed smoke-train --stage ternary --init artifacts/float/best --data data`
 
 ## Prepare
 
-Dry run, then full baseline:
-
 ```bash
-uv run python -m mini_embed prepare --max-articles 200 --out data/dryrun --skip-supervised
-uv run python -m mini_embed prepare --max-articles 100000
-```
-
-Optional outputs (leave default `data/` untouched):
-
-```bash
-uv run python -m mini_embed prepare --max-articles 100000 --no-rare-pairs --out data/no-rare
-uv run python -m mini_embed prepare --max-articles 100000 --vocab-size 16384 --out data/vocab16k
-uv run python -m mini_embed prepare --max-articles 100000 --max-len 256 --out data/len256
-uv run python -m mini_embed prepare --max-articles 200000 --out data/wiki200k
-```
-
-**Defaults:** rare training pairs **on** (`--no-rare-pairs` to drop). Rule matches eval: title token length ≥ 4, appears in ≤ 2 training titles, paired with lead. `--vocab-size` / `--max-len` require training and eval on the same `--data` dir.
-
-**Behavior:** one Wikipedia pass (train-split articles → BPE samples → BPE → pairs/chunks from cache); supervised streams overlap that pass; val/test chunks written; train chunks not materialized. **Ctrl+C** exits 130; partial dirs are incomplete. BPE tie-breaking can change `tokenizer.json` across prepares—re-prepare before training if fingerprints must match.
-
-**Sources & caps:** Wikipedia 200k pairs by **article**; MS MARCO / NQ / GooAQ / NLI / StackExchange / Quora at documented caps (recent baseline: **75,719** MS MARCO train pairs under the 200k cap). Outputs: `pairs_*.jsonl`, `val_chunks.jsonl`, `test_chunks.jsonl`, `wiki_eval_val.jsonl`, `wiki_eval.jsonl`, `tokenizer.json`, `manifest.json`.
-
-BEIR (SciFact, NFCorpus, FiQA) is eval-only—never train on BEIR test queries. Default eval: SciFact + NFCorpus.
-
-## Production pipeline (Phase 2)
-
-Follow-up to the research ablation grid. See [PRODUCTION.md](PRODUCTION.md) for traceability, SKUs, and acceptance gates.
-
-```bash
+uv run python -m mini_embed prepare --max-articles 100000    # → data/ (Phase 1 harness)
 uv run python -m mini_embed prepare --max-articles 200000 --max-len 256 --out data/prod-len256
-
-uv run python -m mini_embed train --stage float --data data/prod-len256 \
-  --conv-stem --rel-pos --out artifacts/prod-standard --seed 42 --epochs 2 \
-  --optimizer adamw --weight-decay 0.01
-
-uv run python -m mini_embed train --stage ternary \
-  --init artifacts/prod-standard/best --data data/prod-len256 \
-  --conv-stem --rel-pos --out artifacts/prod-standard-ternary --max-steps STEPS
-
-uv run python -m mini_embed eval --ckpt artifacts/prod-standard-ternary/best \
-  --data data/prod-len256 --device cpu --beir scifact,nfcorpus \
-  --out artifacts/prod-standard-eval.json
 ```
 
-Repeat for `prod-wide`, `prod-hybrid`, and ternary wide per PRODUCTION.md. Hybrid weight sweep: `uv run python scripts/prod_sparse_weight_sweep.py`.
+Train and eval must use the same `--data`.
 
-## Train
+## Train — Phase 1 (full grid)
 
-### Research / ablation grid (seed 42)
+One script trains all single-flag runs on `data/` (**2 epochs**, **AdamW** `wd=0.01`, weighted val checkpoint on title+rare):
 
 ```bash
-uv run python -m mini_embed train --stage float --seed 42
-uv run python -m mini_embed train --stage float --no-sphere --seed 42
-uv run python -m mini_embed train --stage ternary --init artifacts/float/best
+./scripts/smoke_phase1_grid.sh   # optional: verify all architectures first (~1 min)
+./scripts/train_phase1_grid.sh
+# subset: ./scripts/train_phase1_grid.sh convstem rope swiglu
 ```
 
-`--no-sphere` → `artifacts/float-nosphere` unless `--out` is set. Ternary QAT defaults to **¼ epoch** unless `--max-steps` is set.
+Each train run is preceded by `smoke-train` (2 steps, same flags) to catch arch/device bugs early.
 
-### Experiment grid
-
-One `--out` per run. Same checkpoint rules: title R@10 on shuffled `wiki_eval_val.jsonl`; `--init` requires matching architecture and `max_len`.
-
-| Flags | Output dir |
-| --- | --- |
-| `--batch-size 256` | `artifacts/float-bs256` |
-| `--optimizer adamw --weight-decay 0.01` | `artifacts/float-adamw` |
-| `--queue-size 4096` | `artifacts/float-queue` |
-| `--data data/no-rare` | `artifacts/float-no-rare` |
-| `--stage ternary --init artifacts/float/best --max-steps 13956` | `artifacts/ternary-full` |
-| `--mixer hash` | `artifacts/hash` |
-| `--mixer conv` | `artifacts/conv` |
-| `--mixer linear` | `artifacts/linear` |
-| `--rel-pos` (requires attn mixer) | `artifacts/relpos` |
-| `--conv-stem` | `artifacts/convstem` |
-| `--n-loops 2` | `artifacts/loops2` |
-| `--asymmetric` | `artifacts/asymmetric` |
-| `--sparse` | `artifacts/sparse` |
-| `--matryoshka` | `artifacts/matryoshka` |
-| `--dim 384 --n-layers 6` | `artifacts/wide` |
-| `--extra-pairs data/notes_pairs.jsonl --init artifacts/float/best` | `artifacts/notes` |
+Manual baseline (same recipe):
 
 ```bash
-uv run python -m mini_embed train --stage float --batch-size 256 --out artifacts/float-bs256
-uv run python -m mini_embed train --stage float --optimizer adamw --weight-decay 0.01 --out artifacts/float-adamw
-uv run python -m mini_embed train --stage float --queue-size 4096 --out artifacts/float-queue
-uv run python -m mini_embed train --stage float --data data/no-rare --out artifacts/float-no-rare
-uv run python -m mini_embed train --stage ternary --init artifacts/float/best --max-steps 13956 --out artifacts/ternary-full
-uv run python -m mini_embed train --stage float --mixer hash --out artifacts/hash
-uv run python -m mini_embed train --stage float --mixer conv --out artifacts/conv
-uv run python -m mini_embed train --stage float --mixer linear --out artifacts/linear
-uv run python -m mini_embed train --stage float --rel-pos --out artifacts/relpos
-uv run python -m mini_embed train --stage float --conv-stem --out artifacts/convstem
-uv run python -m mini_embed train --stage float --n-loops 2 --out artifacts/loops2
-uv run python -m mini_embed train --stage float --asymmetric --out artifacts/asymmetric
-uv run python -m mini_embed train --stage float --sparse --out artifacts/sparse
-uv run python -m mini_embed train --stage float --matryoshka --out artifacts/matryoshka
-uv run python -m mini_embed train --stage float --dim 384 --n-layers 6 --out artifacts/wide
-uv run python -m mini_embed train --stage float --extra-pairs data/notes_pairs.jsonl --init artifacts/float/best --out artifacts/notes
+uv run python -m mini_embed train --stage float --data data --seed 42 --epochs 2 \
+  --optimizer adamw --weight-decay 0.01 --out artifacts/float
 ```
 
-Each run writes `run.json`, `metrics.jsonl`, `train_stats.json`, `best` / `last` checkpoints.
+### Measured grid (historical)
+
+See [REPORT.md](REPORT.md) ranking: `convstem`, `relpos`, `wide`, `hash`, etc.
+
+```bash
+uv run python -m mini_embed train --stage float --conv-stem --out artifacts/convstem --seed 42
+uv run python -m mini_embed train --stage float --dim 384 --n-layers 6 --out artifacts/wide --seed 42
+```
+
+After the grid finishes:
+
+```bash
+./scripts/eval_phase1_grid.sh
+```
+
+### Additional Phase 1 building blocks (manual one-offs)
+
+```bash
+uv run python -m mini_embed train --stage float --rope --out artifacts/rope --seed 42
+uv run python -m mini_embed train --stage float --alibi --out artifacts/alibi --seed 42
+uv run python -m mini_embed train --stage float --pool cls --out artifacts/pool-cls --seed 42
+uv run python -m mini_embed train --stage float --pool max --out artifacts/pool-max --seed 42
+uv run python -m mini_embed train --stage float --pool first_last --out artifacts/pool-first-last --seed 42
+uv run python -m mini_embed train --stage float --pool attn --out artifacts/pool-attn --seed 42
+uv run python -m mini_embed train --stage float --swiglu --out artifacts/swiglu --seed 42
+uv run python -m mini_embed train --stage float --no-ffn --out artifacts/no-ffn --seed 42
+uv run python -m mini_embed train --stage float --mixer conv --conv-kernel 5 --out artifacts/conv-k5 --seed 42
+uv run python -m mini_embed train --stage float --n-layers 2 --out artifacts/shallow --seed 42
+uv run python -m mini_embed train --stage float --dim 128 --out artifacts/narrow --seed 42
+uv run python -m mini_embed train --stage float --ffn-dim 512 --out artifacts/ffn-512 --seed 42
+uv run python -m mini_embed train --stage float --n-heads 8 --out artifacts/heads-8 --seed 42
+uv run python -m mini_embed train --stage float --temperature 0.07 --out artifacts/float-temp07 --seed 42
+```
+
+Ternary and recipe ablations: `--stage ternary --init artifacts/float/best`, `--optimizer adamw`, `--batch-size 256`, etc.
+
+## Train — Phase 1.1 combinations (`data/`, 2 epoch AdamW)
+
+Eight-run factorial under `artifacts/phase1_1/` ([PHASES.md](PHASES.md#phase-11-factorial-decision)):
+
+- **Fixed:** `--conv-stem --rel-pos --pool attn`
+- **Axes:** `--mixer conv|linear`; default 4×256 vs `--dim 384 --n-layers 6`; `--swiglu` vs `--no-ffn`
+
+`--rel-pos` with conv/linear is supported (sequence-level relative bias; attention path unchanged). Details: [ARCHITECTURES.md](ARCHITECTURES.md) **relpos**.
+
+Design: [PHASES.md](PHASES.md#phase-11-factorial-decision). Rank 1.1: `accuracy_from_eval.py --same-harness-only artifacts/phase1_1/*-eval.json` (separate from [REPORT.md](REPORT.md)).
+
+```bash
+./scripts/smoke_phase1_1_combos.sh          # optional preflight
+./scripts/train_phase1_1_combos.sh            # all 8
+./scripts/train_phase1_1_combos.sh conv-w-sw  # one combo by id
+
+./scripts/eval_phase1_1_combos.sh
+uv run python scripts/accuracy_from_eval.py --same-harness-only artifacts/phase1_1/*-eval.json
+```
+
+## Train — Scale ([SCALE.md](SCALE.md))
+
+**After Phase 2 lock** only. Copy flags from the winning `artifacts/phase1_1/<id>/best/config.json` onto `--data data/prod-len256` (see [SCALE.md](SCALE.md) example).
 
 ## Eval
 
-Reports include Wikipedia slices, BM25 (cached in `data/bm25_wiki.json` when keys match), BEIR, BEIR BM25 on the same tokenizer-truncated text (cached in `data/bm25_beir_<dataset>.json`), `encode_device`, latency, `ship_bytes`. Token ids cache: `data/eval_tokens/<tokenizer-fingerprint>/`. Indexes: e.g. `artifacts/float-eval.index/`, `artifacts/float-eval.scifact.index/`.
+```bash
+uv run python -m mini_embed eval --ckpt artifacts/rope/best --data data \
+  --beir scifact,nfcorpus --out artifacts/rope-eval.json
 
-### Main comparison
+# After Phase 2 ternary QAT (parent = locked float ckpt):
+uv run python -m mini_embed eval --ckpt artifacts/ternary-full/best --data data \
+  --device cpu --beir scifact,nfcorpus --out artifacts/ternary-full-eval.json
+```
+
+Rank (same harness only):
 
 ```bash
-uv run python -m mini_embed eval --untrained --data data --beir scifact,nfcorpus --out artifacts/untrained-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/float/best --data data --beir scifact,nfcorpus --out artifacts/float-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/float-nosphere/best --data data --beir scifact,nfcorpus --out artifacts/nosphere-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/ternary/best --data data --device cpu --beir scifact,nfcorpus --out artifacts/ternary-eval.json
+uv run python scripts/accuracy_from_eval.py --same-harness-only artifacts/float-eval.json artifacts/convstem-eval.json
+uv run python scripts/accuracy_from_eval.py --same-harness-only artifacts/phase1_1/*-eval.json
+# Needs a checkpoint trained with --sparse (Phase 1.1 runs have no sparse head):
+uv run python scripts/sparse_weight_sweep.py --ckpt artifacts/phase2/<finalist>-sparse/best --data data
 ```
 
-### Index / hybrid variants
+## Export production bundle
+
+Copy a trained checkpoint into a fixed directory for the backend (no `--ckpt` at serve time):
 
 ```bash
-uv run python -m mini_embed eval --ckpt artifacts/float/best --data data --beir scifact,nfcorpus --index-dtype int8 --out artifacts/float-int8-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/float/best --data data --beir scifact,nfcorpus --index-dtype binary --binary-rescore --out artifacts/float-binary-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/matryoshka/best --data data --beir scifact,nfcorpus --dims 64,128,256 --out artifacts/matryoshka-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/sparse/best --data data --beir scifact,nfcorpus --sparse-weight 0.3 --out artifacts/sparse-eval.json
+uv run python -m mini_embed export \
+  --from artifacts/<locked-ternary>/best \
+  --to dist/flit-embed-v3 \
+  --model-id flit-embed-v3 --model-version 3
 ```
 
-(`article_pool` is already in default Wikipedia reports; `--article-pool` only changes index build metadata.)
+Deploy `dist/flit-embed-v3` as `./model` or set `FLIT_EMBED_MODEL_DIR`.
 
-### Experiment checkpoints (full reports)
+## Production CLI (notes + queries)
+
+Chunking: `title` + `\n\n` + `body`, then token windows (`max_len` from bundle, overlap 32). Cosine-ready L2-normalized dense vectors.
 
 ```bash
-uv run python -m mini_embed eval --ckpt artifacts/float-bs256/best --data data --beir scifact,nfcorpus --out artifacts/float-bs256-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/float-adamw/best --data data --beir scifact,nfcorpus --out artifacts/float-adamw-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/float-queue/best --data data --beir scifact,nfcorpus --out artifacts/float-queue-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/float-no-rare/best --data data/no-rare --beir scifact,nfcorpus --out artifacts/float-no-rare-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/ternary-full/best --data data --device cpu --beir scifact,nfcorpus --out artifacts/ternary-full-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/hash/best --data data --beir scifact,nfcorpus --out artifacts/hash-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/conv/best --data data --beir scifact,nfcorpus --out artifacts/conv-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/linear/best --data data --beir scifact,nfcorpus --out artifacts/linear-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/relpos/best --data data --beir scifact,nfcorpus --out artifacts/relpos-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/convstem/best --data data --beir scifact,nfcorpus --out artifacts/convstem-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/loops2/best --data data --beir scifact,nfcorpus --out artifacts/loops2-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/asymmetric/best --data data --beir scifact,nfcorpus --out artifacts/asymmetric-eval.json
-uv run python -m mini_embed eval --ckpt artifacts/wide/best --data data --beir scifact,nfcorpus --out artifacts/wide-eval.json
+export FLIT_EMBED_MODEL_DIR=/path/to/flit-embed-v3
+
+uv run python -m mini_embed index-note --title "My note" --body "Paragraph one."
+uv run python -m mini_embed index-note --json note.json
+uv run python -m mini_embed embed-query --text "find my note"
 ```
 
-Matryoshka and sparse hybrid evals are in **Index / hybrid variants** above (`--dims`, `--sparse-weight`).
+Stdout is JSON (`chunks[]` with `ordinal`, `text`, `embedding`; queries return a single `embedding`).
 
-After notes training:
+## Infer (research checkpoints)
 
 ```bash
-uv run python -m mini_embed eval --ckpt artifacts/notes/best --data data --beir scifact,nfcorpus --out artifacts/notes-eval.json
+uv run python -m mini_embed encode --ckpt artifacts/float/best --text "hello"
+uv run python -m mini_embed index --ckpt artifacts/float/best --chunks data/test_chunks.jsonl --out artifacts/index
+uv run python -m mini_embed search --ckpt artifacts/float/best --index artifacts/index --query "hello" --k 10
 ```
-
-`--device` overrides accuracy encode device (ternary defaults to CPU). Latency is always CPU.
-
-## Infer
-
-```bash
-uv run python -m mini_embed encode --ckpt artifacts/ternary/best --text "sphere training"
-uv run python -m mini_embed index --ckpt artifacts/ternary/best --chunks data/test_chunks.jsonl --out artifacts/index
-uv run python -m mini_embed search --ckpt artifacts/ternary/best --index artifacts/index --query "unit sphere embeddings" --k 10
-uv run python -m mini_embed index --ckpt artifacts/float/best --chunks data/test_chunks.jsonl --out artifacts/index-int8 --index-dtype int8
-```
-
-```python
-from mini_embed import Embedder, Index
-
-embedder = Embedder.load("artifacts/ternary/best")
-vectors = embedder.encode(["a note chunk"])
-index = Index.build(embedder, [{"id": "1", "text": "a note chunk"}])
-hits = index.search_text(embedder, "note", k=5)
-```
-
-Reindex when `model_id` or tokenizer fingerprint changes. `search` checks `tokenizer_hash`.
 
 ## Tests
 
 ```bash
-uv run ruff check src tests
+uv run ruff check src tests scripts
 uv run pytest
 ```

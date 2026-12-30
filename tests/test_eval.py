@@ -123,6 +123,7 @@ def test_latency_stays_on_cpu(tmp_path: Path):
         assert "bm25" in report["wikipedia"]
         assert "article_pool" in report["wikipedia"]
         assert "first_chunk" in report["wikipedia"]
+        assert report["harness"]["max_len"] == cpu.max_len
     else:
         report = run_eval(ckpt, data_dir, out_path=tmp_path / "eval.json", device="cpu")
         assert report["encode_device"] == "cpu"
@@ -130,6 +131,8 @@ def test_latency_stays_on_cpu(tmp_path: Path):
         assert "ship_bytes" in report["model_bytes"]
         assert "search_p50_ms" in report["latency"]
         assert "bm25" in report["wikipedia"]
+        assert report["harness"]["data_dir"] == str(data_dir)
+        assert report["harness"]["max_len"] == cpu.max_len
 
 
 def test_eval_report_experiment_keys(tmp_path: Path):

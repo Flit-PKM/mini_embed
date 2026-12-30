@@ -18,7 +18,7 @@ from mini_embed.tokenizer import ByteBPE, pad_batch
 
 log = get_logger("train")
 
-# Production checkpoint: title-only val picks Wikipedia title smoke; rare is harder in-domain signal.
+# Ship recipe (Phase 1.1+): weight rare higher than title on val Wikipedia queries.
 VAL_CHECKPOINT_TITLE_WEIGHT = 0.4
 VAL_CHECKPOINT_RARE_WEIGHT = 0.6
 
@@ -152,6 +152,121 @@ def git_commit() -> str | None:
         return None
 
 
+def _assert_grad_devices(model: torch.nn.Module) -> None:
+    for name, param in model.named_parameters():
+        if param.grad is None:
+            continue
+        if param.grad.device != param.device:
+            raise RuntimeError(
+                f"gradient device mismatch on {name}: "
+                f"param={param.device} grad={param.grad.device}"
+            )
+
+
+def smoke_train(
+    data_dir: Path,
+    cfg: ModelConfig | None = None,
+    *,
+    sphere: bool = True,
+    device: str | None = None,
+    steps: int = 2,
+    seed: int = 0,
+    queue_size: int = 0,
+) -> None:
+    """Few forward/backward/optimizer steps; catches device/arch bugs before long runs."""
+    ensure_logging()
+    seed_everything(seed)
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    if not (data_dir / "tokenizer.json").is_file():
+        raise FileNotFoundError(f"missing tokenizer in {data_dir}")
+    tokenizer = ByteBPE.load(data_dir / "tokenizer.json")
+    cfg = cfg or ModelConfig(sphere=sphere, ternary=False)
+    cfg.sphere = sphere
+    cfg.vocab_size = tokenizer.vocab_size
+    cfg.max_len = _data_max_len(data_dir)
+    model = build_model(cfg)
+    model.to(device)
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    queue = NegQueue(queue_size, cfg.dim, device)
+    sparse_queue = NegQueue(queue_size, cfg.vocab_size, device) if cfg.sparse else None
+    bsz = 4
+    seq = min(cfg.max_len, 48)
+    nce = matryoshka_nce if cfg.matryoshka else info_nce
+    vocab_hi = max(tokenizer.vocab_size - 1, 2)
+    log.info(
+        "smoke device=%s mixer=%s asymmetric=%s sparse=%s max_len=%s steps=%s queue=%s",
+        device,
+        cfg.mixer,
+        cfg.asymmetric,
+        cfg.sparse,
+        cfg.max_len,
+        steps,
+        queue_size,
+    )
+    for _ in range(max(steps, 1)):
+        ids = torch.randint(1, vocab_hi, (bsz, seq), device=device)
+        mask = torch.ones(bsz, seq, device=device, dtype=torch.long)
+        opt.zero_grad(set_to_none=True)
+        queued = queue.get()
+        if cfg.sparse:
+            q, q_sparse = model.encode_sparse(ids, mask, role="query")
+            d, d_sparse = model.encode_sparse(ids, mask, role="doc")
+            queued_sparse = None if sparse_queue is None else sparse_queue.get()
+            loss = nce(q, d, 0.05, queued, None) + info_nce(
+                q_sparse, d_sparse, 0.05, queued_sparse, None
+            )
+        else:
+            q = model(ids, mask, role="query")
+            d = model(ids, mask, role="doc")
+            loss = nce(q, d, 0.05, queued, None)
+        if not torch.isfinite(loss):
+            raise RuntimeError(f"smoke loss not finite: {loss.item()}")
+        loss.backward()
+        _assert_grad_devices(model)
+        opt.step()
+        queue.enqueue(d)
+        if sparse_queue is not None:
+            sparse_queue.enqueue(d_sparse)
+    log.info("smoke ok params=%s", count_params(model))
+
+
+def smoke_ternary(
+    data_dir: Path,
+    init: Path,
+    *,
+    device: str | None = None,
+    steps: int = 2,
+    seed: int = 0,
+) -> None:
+    """Few QAT steps after float init."""
+    ensure_logging()
+    seed_everything(seed)
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    log.info("smoke ternary init=%s device=%s steps=%s", init, device, steps)
+    model, _tokenizer, _meta = load_model(init, device="cpu", packed=False)
+    _assert_init_compatible(model.cfg, None, data_dir)
+    model.set_ternary(True)
+    model.to(device)
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    cfg = model.cfg
+    bsz = 4
+    seq = min(cfg.max_len, 48)
+    vocab_hi = max(cfg.vocab_size - 1, 2)
+    for _ in range(max(steps, 1)):
+        ids = torch.randint(1, vocab_hi, (bsz, seq), device=device)
+        mask = torch.ones(bsz, seq, device=device, dtype=torch.long)
+        opt.zero_grad(set_to_none=True)
+        q = model(ids, mask, role="query")
+        d = model(ids, mask, role="doc")
+        loss = info_nce(q, d, 0.05, None, None)
+        loss.backward()
+        _assert_grad_devices(model)
+        opt.step()
+    log.info("smoke ternary ok")
+
+
 def seed_everything(seed: int) -> torch.Generator:
     random.seed(seed)
     torch.manual_seed(seed)
@@ -186,6 +301,12 @@ _INIT_ARCH_KEYS = (
     "asymmetric",
     "sparse",
     "matryoshka",
+    "pool",
+    "pos_kind",
+    "swiglu",
+    "no_ffn",
+    "conv_kernel",
+    "qk_norm",
 )
 
 

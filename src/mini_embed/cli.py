@@ -6,12 +6,15 @@ import os
 import sys
 from pathlib import Path
 
+from mini_embed.bundle import export_bundle, load_production_embedder
 from mini_embed.config import MAX_LEN, VOCAB_SIZE, ModelConfig
 from mini_embed.data import prepare_dataset, read_jsonl
 from mini_embed.eval import run_eval, run_untrained_eval
 from mini_embed.infer import Embedder, Index
 from mini_embed.log import get_logger, setup_logging
-from mini_embed.train import train
+from mini_embed.pipeline import embed_query as pipeline_embed_query
+from mini_embed.pipeline import index_note as pipeline_index_note
+from mini_embed.train import smoke_ternary, smoke_train, train
 
 
 def _train_out(args: argparse.Namespace) -> Path:
@@ -41,7 +44,38 @@ def _parse_dims(raw: str) -> list[int] | None:
     return dims or None
 
 
+def _add_model_arch_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--no-sphere", action="store_true")
+    p.add_argument("--dim", type=int, default=256)
+    p.add_argument("--n-layers", type=int, default=4)
+    p.add_argument("--n-heads", type=int, default=4)
+    p.add_argument("--ffn-dim", type=int, default=1024)
+    p.add_argument("--mixer", choices=["attn", "conv", "linear", "hash"], default="attn")
+    p.add_argument("--n-loops", type=int, default=1)
+    p.add_argument("--rel-pos", action="store_true")
+    p.add_argument("--conv-stem", action="store_true")
+    p.add_argument("--asymmetric", action="store_true")
+    p.add_argument("--sparse", action="store_true")
+    p.add_argument("--matryoshka", action="store_true")
+    p.add_argument(
+        "--pool",
+        choices=["mean", "cls", "max", "first_last", "attn"],
+        default="mean",
+    )
+    p.add_argument("--rope", action="store_true", help="RoPE instead of learned positions")
+    p.add_argument("--alibi", action="store_true", help="ALiBi attention biases (attn mixer)")
+    p.add_argument("--swiglu", action="store_true")
+    p.add_argument("--no-ffn", action="store_true")
+    p.add_argument("--conv-kernel", type=int, default=3)
+    p.add_argument("--qk-norm", action="store_true")
+
+
 def _cfg_from_train_args(args: argparse.Namespace) -> ModelConfig:
+    pos_kind = "learned"
+    if args.rope:
+        pos_kind = "rope"
+    elif args.alibi:
+        pos_kind = "alibi"
     return ModelConfig(
         dim=args.dim,
         n_layers=args.n_layers,
@@ -55,6 +89,12 @@ def _cfg_from_train_args(args: argparse.Namespace) -> ModelConfig:
         asymmetric=args.asymmetric,
         sparse=args.sparse,
         matryoshka=args.matryoshka,
+        pool=args.pool,
+        pos_kind=pos_kind,
+        swiglu=args.swiglu,
+        no_ffn=args.no_ffn,
+        conv_kernel=args.conv_kernel,
+        qk_norm=args.qk_norm,
     )
 
 
@@ -87,7 +127,7 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--out", type=Path, default=Path("artifacts/float"))
     p_train.add_argument("--stage", choices=["float", "ternary"], default="float")
     p_train.add_argument("--init", type=Path, default=None)
-    p_train.add_argument("--no-sphere", action="store_true")
+    _add_model_arch_args(p_train)
     p_train.add_argument("--epochs", type=int, default=1)
     p_train.add_argument("--batch-size", type=int, default=64)
     p_train.add_argument("--lr", type=float, default=3e-4)
@@ -101,17 +141,31 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--queue-size", type=int, default=0)
     p_train.add_argument("--val-queries", type=int, default=512)
     p_train.add_argument("--extra-pairs", type=Path, default=None)
-    p_train.add_argument("--dim", type=int, default=256)
-    p_train.add_argument("--n-layers", type=int, default=4)
-    p_train.add_argument("--n-heads", type=int, default=4)
-    p_train.add_argument("--ffn-dim", type=int, default=1024)
-    p_train.add_argument("--mixer", choices=["attn", "conv", "linear", "hash"], default="attn")
-    p_train.add_argument("--n-loops", type=int, default=1)
-    p_train.add_argument("--rel-pos", action="store_true")
-    p_train.add_argument("--conv-stem", action="store_true")
-    p_train.add_argument("--asymmetric", action="store_true")
-    p_train.add_argument("--sparse", action="store_true")
-    p_train.add_argument("--matryoshka", action="store_true")
+
+    p_smoke = sub.add_parser(
+        "smoke-train",
+        help="short train steps to verify architecture (GPU if available)",
+        parents=[common],
+    )
+    p_smoke.add_argument("--data", type=Path, default=Path("data"))
+    p_smoke.add_argument("--device", default=None)
+    p_smoke.add_argument("--steps", type=int, default=2)
+    p_smoke.add_argument("--queue-size", type=int, default=0)
+    p_smoke.add_argument(
+        "--init",
+        type=Path,
+        default=None,
+        help="with --stage ternary: float parent ckpt",
+    )
+    p_smoke.add_argument("--stage", choices=["float", "ternary"], default="float")
+    # Accepted so Phase 1 grid ${extra} can be forwarded; smoke ignores recipe knobs.
+    p_smoke.add_argument("--temperature", type=float, default=None)
+    p_smoke.add_argument("--batch-size", type=int, default=None)
+    p_smoke.add_argument("--optimizer", choices=["adam", "adamw"], default=None)
+    p_smoke.add_argument("--weight-decay", type=float, default=None)
+    p_smoke.add_argument("--epochs", type=int, default=None)
+    p_smoke.add_argument("--seed", type=int, default=None)
+    _add_model_arch_args(p_smoke)
 
     p_eval = sub.add_parser("eval", help="retrieval and latency eval", parents=[common])
     p_eval.add_argument("--ckpt", type=Path, default=None)
@@ -151,6 +205,52 @@ def main(argv: list[str] | None = None) -> None:
     p_search.add_argument("--query", required=True)
     p_search.add_argument("--k", type=int, default=10)
 
+    p_export = sub.add_parser(
+        "export",
+        help="copy checkpoint into a production model bundle directory",
+        parents=[common],
+    )
+    p_export.add_argument("--from", dest="src", type=Path, required=True)
+    p_export.add_argument("--to", type=Path, required=True)
+    p_export.add_argument(
+        "--model-id",
+        default=None,
+        help="friendly model_id written to bundle.json (e.g. flit-embed-v3)",
+    )
+    p_export.add_argument("--model-version", default=None)
+
+    prod = argparse.ArgumentParser(add_help=False)
+    prod.add_argument(
+        "--model-dir",
+        type=Path,
+        default=None,
+        help="bundle directory (default: FLIT_EMBED_MODEL_DIR or ./model)",
+    )
+    prod.add_argument("--device", default="cpu")
+
+    p_inote = sub.add_parser(
+        "index-note",
+        help="chunk a note and return dense embeddings JSON",
+        parents=[common, prod],
+    )
+    p_inote.add_argument("--title", default="")
+    p_inote.add_argument("--body", default="")
+    p_inote.add_argument("--body-file", type=Path, default=None)
+    p_inote.add_argument(
+        "--json",
+        dest="json_path",
+        type=Path,
+        default=None,
+        help='note as JSON file with "title" and "body"',
+    )
+
+    p_eq = sub.add_parser(
+        "embed-query",
+        help="embed a search query JSON",
+        parents=[common, prod],
+    )
+    p_eq.add_argument("--text", required=True)
+
     args = parser.parse_args(argv)
     setup_logging(level=args.log_level, log_file=_default_log_file(args))
     log = get_logger("cli")
@@ -187,6 +287,23 @@ def _run(args: argparse.Namespace, log) -> None:
         for handler in get_logger().handlers:
             handler.flush()
         os._exit(0)
+
+    if args.cmd == "smoke-train":
+        if args.stage == "ternary":
+            if args.init is None:
+                raise SystemExit("smoke-train --stage ternary requires --init")
+            smoke_ternary(args.data, args.init, device=args.device, steps=args.steps)
+        else:
+            smoke_train(
+                args.data,
+                cfg=_cfg_from_train_args(args),
+                sphere=not args.no_sphere,
+                device=args.device,
+                steps=args.steps,
+                queue_size=args.queue_size,
+            )
+        print("smoke ok")
+        return
 
     if args.cmd == "train":
         out = _train_out(args)
@@ -277,6 +394,32 @@ def _run(args: argparse.Namespace, log) -> None:
         log.info("search k=%s index=%s n=%s", args.k, args.index, len(index.chunks))
         hits = index.search_text(embedder, args.query, k=args.k)
         print(json.dumps(hits, indent=2, ensure_ascii=False))
+        return
+
+    if args.cmd == "export":
+        path = export_bundle(
+            args.src,
+            args.to,
+            model_id=args.model_id,
+            model_version=args.model_version,
+        )
+        print(f"exported -> {path}")
+        return
+
+    if args.cmd in ("index-note", "embed-query"):
+        embedder, model_dir = load_production_embedder(args.model_dir, device=args.device)
+        if args.cmd == "index-note":
+            title, body = args.title, args.body
+            if args.json_path is not None:
+                payload = json.loads(args.json_path.read_text(encoding="utf-8"))
+                title = payload.get("title", title)
+                body = payload.get("body", body)
+            if args.body_file is not None:
+                body = args.body_file.read_text(encoding="utf-8")
+            out = pipeline_index_note(embedder, model_dir, title, body)
+        else:
+            out = pipeline_embed_query(embedder, model_dir, args.text)
+        print(json.dumps(out, ensure_ascii=False))
         return
 
 
