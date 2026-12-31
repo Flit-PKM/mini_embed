@@ -193,7 +193,7 @@ Screen on `data/` first. If a JEPA recipe wins, carry it into the ~2M-pair confi
 - **Collapse.** JEPA can map everything to one point. Log-det, VICReg, SIGReg, and the monitors above are the defense; none of them have been run here.
 - **Batch 64 vs dim 256/384.** Log-det on the raw batch covariance is singular at the current recipe. See the four fixes in the loss section.
 - **Unproven for this task.** JEPA for text retrieval still has to beat contrastive-only on this harness. E1 vs E2 vs E3 is the test.
-- **Unlabeled corpus.** Which text, and how much. Starting point: Wikipedia train-split articles already sampled for `data/`, same tokenizer, same `article_split` so val/test articles stay out of pretrain. Pair-only sources (GooAQ, MS MARCO, …) are not in `train_chunks.jsonl` yet—see [REPORT_PHASE2.md — Corpora for JEPA](REPORT_PHASE2.md#corpora-for-jepa-style-pretrain).
+- **Unlabeled corpus.** Which text, and how much. Starting point: Wikipedia train-split articles already sampled for `data/`, same tokenizer, same `article_split` so val/test articles stay out of pretrain. Pair-only sources (GooAQ, MS MARCO, …) are not in `train_chunks.jsonl` yet—see [REPORT_PHASE2.md](REPORT_PHASE2.md#jepa-model-pretrain-then-pair-training-e2e3-and-successors).
 - **Compute.** Pretrain is an extra pass over unlabeled chunks, then stage 2. Budget it like the rest of Phase 2: same spend per finalist.
 - **Sphere updates.** `SphereBlock` L2-normalizes token states every mix. The predictor and the log-det term have to live with that geometry; I may need to apply anti-collapse on a pre-norm or projected view.
 - **Ternary QAT.** Phase 2 still compresses the float parent. A JEPA-initialized float checkpoint has to remain a valid `--init` for `--stage ternary`.
