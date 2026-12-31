@@ -153,6 +153,10 @@ This is **conv-w-sw** trained only on question–passage pairs. Screening score:
 - **Test:** No extra screening run. Watch the 2b curve.
 - **Done when:** The 2b recipe says “2 epochs” or “3 epochs,” based on that curve.
 
+**GradCache for a larger pair-training batch** — see Efficiency. Batch size is a training knob: every other item in the batch is a wrong answer, so a bigger batch makes the task harder.
+
+**Checkpoint averaging and merging** — see Accuracy. After training, average saved weights instead of trusting one Wikipedia-picked checkpoint.
+
 ### Inference
 
 Nothing in serving (index format, hybrid search, faster lookup) has to be in place before 2b. Those choices need a finished float checkpoint from the big run.
@@ -165,6 +169,13 @@ Nothing in serving (index format, hybrid search, faster lookup) has to be in pla
 - **Why:** A second pair-training process ran out of memory and risked damaging checkpoints.
 - **Test:** `pgrep` / `nvidia-smi` before 2b. No model eval needed.
 - **Done when:** The 2b start notes show a free GPU.
+
+**GradCache: large contrastive batch that still fits in memory**
+
+- **What:** **GradCache** ([https://arxiv.org/abs/2101.06983](https://arxiv.org/abs/2101.06983)) splits a large batch (for example 512) into small chunks that fit in 8 GB of GPU memory, while still computing the pair-training loss over the whole batch.
+- **Why:** In contrastive training every other item in the batch acts as a wrong answer, so batch size sets how hard the task is. Today pair training uses batch 64. A larger batch gives more wrong answers per step, without needing a bigger GPU.
+- **Test:** Needs code. Screen on `data/`: current batch 64 vs a large GradCache batch. Same harness eval.
+- **Done when:** GradCache is implemented, the screening comparison is run, and the better batch size is chosen for 2b.
 
 ### Accuracy
 
@@ -181,6 +192,22 @@ Nothing in serving (index format, hybrid search, faster lookup) has to be in pla
 - **Why:** One seed cannot tell a real ~1 point gap from luck. The limitations section already says this.
 - **Test:** After 2a (and after the JEPA screening recipes), run 2–3 seeds on `data/` for the recipes that will go to 2b. Same harness eval each time.
 - **Done when:** The recipe chosen for 2b has an average score, not a single-seed score, or the gap vs the other recipe is clearly larger than ~0.01.
+
+**Checkpoint averaging (model soups)**
+
+- **What:** Average the weights of the last few checkpoints, or of runs that used different random starts. This is called a **model soup** ([https://arxiv.org/abs/2203.05482](https://arxiv.org/abs/2203.05482)). Search still uses one model; the average is free at inference.
+- **Why:** Averaging tends to help most on unfamiliar data. It also reduces dependence on picking one checkpoint from the Wikipedia check set.
+- **Test:** Cheap. Before 2b, take a screening run’s last few checkpoints (or the 2–3 seed runs) and average them. Compare the soup to the single saved checkpoint on the same harness.
+- **Done when:** The 2b recipe says whether the shipped float model is one checkpoint or a soup, based on that screening comparison.
+
+**Model merging across data groups**
+
+- **What:** Train one shared base first. Fine-tune copies on different data groups (for 2b: Wikipedia, GooAQ, StackExchange, NLI, Quora). Average the copies’ weights. The average can be weighted, for example more science if outside-topic scores lag.
+- **Why:** Mixed training can let one source dominate. Separate fine-tunes plus an average is another way to keep each source’s skill.
+- **Key condition:** Every copy must start from the **same** checkpoint. Averaging models trained separately from scratch does not work.
+- **Risk:** If two datasets pull the same weights in opposite directions, a plain average blurs both. **Task arithmetic** ([https://arxiv.org/abs/2212.04089](https://arxiv.org/abs/2212.04089)) and **TIES-merging** ([https://arxiv.org/abs/2306.01708](https://arxiv.org/abs/2306.01708)) are ways to handle that clash.
+- **Test:** Screen on `data/`: one model fine-tuned on all pair data mixed, vs the same data split into 2–3 groups, fine-tuned separately from the same base, then averaged. Same harness.
+- **Done when:** Before 2b, the recipe says whether 2b uses mixing or merging.
 
 ### Later (after the big run)
 
@@ -269,6 +296,10 @@ Skip query-only strings (too short) and huge generic web crawls until chunking m
 - **Test:** Dry-run the train scripts with two different `OUT` paths. No harness eval needed.
 - **Done when:** A second pretrain cannot clobber the first, including any 2b pretrain.
 
+**GradCache on the pair-training stage** — same item as the baseline model. After JEPA, pair training still uses batch 64 unless GradCache screening picks a larger batch.
+
+**Checkpoint averaging and merging** — see Accuracy. For this model, the JEPA-pretrained checkpoint is the natural shared base for later copies.
+
 ### Inference
 
 Nothing in serving has to be in place before 2b. E3 is an eval of the pretrained checkpoint; that sits under Training, not under ship-time search.
@@ -291,6 +322,8 @@ Nothing in serving has to be in place before 2b. E3 is an eval of the pretrained
 
 **One GPU job at a time** — same rule as the baseline model.
 
+**GradCache on pair training** — same screening as the baseline: batch 64 vs a large GradCache batch, same harness. Done when that comparison has chosen the 2b pair-training batch size for this model too.
+
 ### Accuracy
 
 Same two items as the baseline, because both models share the save rule and the single-seed limit:
@@ -309,6 +342,8 @@ E3’s harness score is the first accuracy read on the JEPA encoder alone.
 - **How to read them:** If E3 shows clear topic structure but weaker search scores, JEPA is learning the right thing, and the hand-off to pair training is where it is lost. If E3 has neither topic structure nor search skill, fix pretraining before more pair-training recipes.
 - **Test:** After E3, run the checks on `jepa/best`. Then log them during (a), (b), and (c). Same Wikipedia chunks every time, so the plots compare.
 - **Done when:** E3 and each of the three variants have the clustering (or 2D) result and the rank / cosine / top-direction logs written next to the harness scores.
+
+**Checkpoint averaging and model merging** — same two items as the baseline. Extra rule for this model: every merged copy must start from the same JEPA-pretrained checkpoint (or the same post-JEPA pair-trained base). Do not average models that started from scratch on their own.
 
 ### Later (after the big run)
 
@@ -330,13 +365,16 @@ Do these in order. Stop a JEPA step only when its own “done when” says the e
 4. Check the GPU is free before every long job.
 5. Implement checkpoint saving that blends Wikipedia checks with a small fixed BEIR sample.
 6. Screen baseline learning rate and temperature on `data/` (2a).
-7. If E3 is usable: screen a gentler JEPA hand-off (`1e-4`, fewer epochs, or frozen lower layers at first).
-8. If E3 is usable: three-way interleaving comparison on `data/` — (a) E2 sequential, (b) alternating blocks per slice (note block size), (c) combined loss with rising `w`. Log the topic checks on each.
-9. Strengthen JEPA anti-collapse (larger effective batch, accumulation, or a shorter projection) and keep logging effective rank and mean pairwise cosine.
-10. Screen a small E4 / E5 set (anti-collapse and masking) if step 7 is still in play.
-11. Build broader unlabeled train chunks for JEPA (2b sources; never SciFact / NFCorpus docs). Same-text pretrain is allowed; broader text is where JEPA should add more.
-12. Re-run the recipes that will go to 2b with 2–3 seeds.
-13. Start **2b** (~2M pairs) with the written recipes. Leave compression, index format, BM25 hybrid, and contrastive-batch curriculum until after that run.
+7. Implement GradCache and screen pair-training batch 64 vs a large GradCache batch on `data/`. Use the winner for both models’ 2b pair training.
+8. If E3 is usable: screen a gentler JEPA hand-off (`1e-4`, fewer epochs, or frozen lower layers at first).
+9. If E3 is usable: three-way interleaving comparison on `data/` — (a) E2 sequential, (b) alternating blocks per slice (note block size), (c) combined loss with rising `w`. Log the topic checks on each.
+10. Strengthen JEPA anti-collapse (larger effective batch, accumulation, or a shorter projection) and keep logging effective rank and mean pairwise cosine.
+11. Screen a small E4 / E5 set (anti-collapse and masking) if step 8 is still in play.
+12. Build broader unlabeled train chunks for JEPA (2b sources; never SciFact / NFCorpus docs). Same-text pretrain is allowed; broader text is where JEPA should add more.
+13. Screen checkpoint averaging (last few checkpoints or different-seed runs) on `data/`.
+14. Screen mixed pair training vs 2–3 group fine-tunes from the same base, then averaged. For the JEPA model, that base is the JEPA checkpoint. Decide mixing vs merging for 2b.
+15. Re-run the recipes that will go to 2b with 2–3 seeds.
+16. Start **2b** (~2M pairs) with the written recipes. Leave compression, index format, BM25 hybrid, and contrastive-batch curriculum until after that run.
 
 ---
 

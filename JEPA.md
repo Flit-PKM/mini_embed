@@ -199,6 +199,12 @@ Contrastive training also pushes non-matching items apart (**uniformity**; Wang 
 
 Reversing the order of contrastive batches likely does little when data is shuffled. Order matters if batches differ on purpose (easy-to-hard curriculum). That is a later option, not part of this screen.
 
+**Pair-training batch and weight averaging** (both the baseline and this model’s pair-training stage), before 2b:
+
+- **GradCache** (https://arxiv.org/abs/2101.06983): contrastive batch size sets how many wrong answers each step sees. GradCache runs a large batch (for example 512) as small chunks that fit in 8 GB, with the loss still over the whole batch. Screen batch 64 vs a large GradCache batch on `data/`.
+- **Checkpoint averaging / model soups** (https://arxiv.org/abs/2203.05482): average the last few checkpoints or different-seed runs. Free at search time; often helps unfamiliar data; less tied to the Wikipedia save rule.
+- **Merge across data groups:** fine-tune copies from one shared base, then average. Every copy must start from that same checkpoint. For this model, the JEPA checkpoint is the natural base. If sources pull weights apart, plain averaging blurs; task arithmetic (https://arxiv.org/abs/2212.04089) and TIES-merging (https://arxiv.org/abs/2306.01708) handle that. Screen mixed training vs 2–3 group fine-tunes from the same base, then decide mixing vs merging for 2b.
+
 ---
 
 ## Chunking notes
@@ -253,3 +259,7 @@ Reversing the order of contrastive batches likely does little when data is shuff
 - ByT5 — https://arxiv.org/abs/2105.13626
 - CANINE — https://arxiv.org/abs/2103.06874
 - Wang & Isola, alignment and uniformity — https://arxiv.org/abs/2005.10242
+- GradCache — https://arxiv.org/abs/2101.06983
+- Model soups — https://arxiv.org/abs/2203.05482
+- Task arithmetic — https://arxiv.org/abs/2212.04089
+- TIES-merging — https://arxiv.org/abs/2306.01708
