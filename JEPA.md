@@ -176,6 +176,29 @@ E1–E3 answer the Phase 2 question: does JEPA raise the ceiling of the 1.1 winn
 
 Screen on `data/` first. If a JEPA recipe wins, carry it into the ~2M-pair confirm with the rest of Phase 2. Unlabeled pretrain text is extra **training** data; the **test** set stays the Phase 1 harness.
 
+### After E3: topic checks, then how the two stages share the run
+
+Plain write-up and the pre-2b checklist: [REPORT_PHASE2.md](REPORT_PHASE2.md#jepa-model-pretrain-then-pair-training-e2e3-and-successors).
+
+**Same text is not harmful.** Pretraining on the same Wikipedia chunks that later appear in pairs adds less, because it shows no new information. Broader unlabeled text is where JEPA should pull ahead. Never pretrain on SciFact or NFCorpus documents.
+
+**Topic-direction checks** (E3, then each schedule below), logged across training:
+
+1. Embed a few hundred Wikipedia chunks with known topics (titles or categories). Same-topic chunks should sit closer than different-topic ones. Clustering score or 2D plot.
+2. Share of variance in the top directions, effective rank, and mean pairwise cosine.
+
+Contrastive training also pushes non-matching items apart (**uniformity**; Wang & Isola 2020, https://arxiv.org/abs/2005.10242). These logs show whether JEPA and pair training agree on the shape. If E3 has clear topic structure but weaker search scores, JEPA learned the right thing and the hand-off is where it is lost.
+
+**Three schedules**, same harness and `data/`, after E3 and the gentler hand-off screen. Goal: topic directions from the start (same subject along a shared direction, different subjects apart), instead of reshaping the space only at the end.
+
+| Id | Schedule | Notes |
+| --- | --- | --- |
+| **(a)** | E2 as is: all JEPA, then all contrastive | Sequential baseline. Full-strength pair training can reshape everything. |
+| **(b)** | Split data into slices; per slice, JEPA then contrastive refine | Neither stage drifts far before the other pulls it back. **Block size** is a knob. Large blocks risk tug-of-war; smaller blocks are smoother. |
+| **(c)** | Combined loss every step: `JEPA + w × contrastive` | `w` starts low and rises. Smooth “meaning first.” LLM-JEPA combines losses this way (https://arxiv.org/abs/2509.14252). |
+
+Reversing the order of contrastive batches likely does little when data is shuffled. Order matters if batches differ on purpose (easy-to-hard curriculum). That is a later option, not part of this screen.
+
 ---
 
 ## Chunking notes
@@ -229,3 +252,4 @@ Screen on `data/` first. If a JEPA recipe wins, carry it into the ~2M-pair confi
 - Sentence-BERT — https://arxiv.org/abs/1908.10084
 - ByT5 — https://arxiv.org/abs/2105.13626
 - CANINE — https://arxiv.org/abs/2103.06874
+- Wang & Isola, alignment and uniformity — https://arxiv.org/abs/2005.10242
