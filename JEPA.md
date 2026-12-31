@@ -205,6 +205,8 @@ Reversing the order of contrastive batches likely does little when data is shuff
 - **Checkpoint averaging / model soups** (https://arxiv.org/abs/2203.05482): average the last few checkpoints or different-seed runs. Free at search time; often helps unfamiliar data; less tied to the Wikipedia save rule.
 - **Merge across data groups:** fine-tune copies from one shared base, then average. Every copy must start from that same checkpoint. For this model, the JEPA checkpoint is the natural base. If sources pull weights apart, plain averaging blurs; task arithmetic (https://arxiv.org/abs/2212.04089) and TIES-merging (https://arxiv.org/abs/2306.01708) handle that. Screen mixed training vs 2–3 group fine-tunes from the same base, then decide mixing vs merging for 2b.
 
+**Later (after 2b), optional:** a small hashed bigram/trigram memory table (Engram-style, https://arxiv.org/abs/2601.07372) gated into an early layer, so surface names and rare terms have their own store and the JEPA core can stay on meaning. Same harness; watch rare-word recall and cross-topic scores. Applies to the baseline too. Details: [REPORT_PHASE2.md](REPORT_PHASE2.md#later-after-the-big-run-1).
+
 ---
 
 ## Chunking notes
@@ -263,3 +265,5 @@ Reversing the order of contrastive batches likely does little when data is shuff
 - Model soups — https://arxiv.org/abs/2203.05482
 - Task arithmetic — https://arxiv.org/abs/2212.04089
 - TIES-merging — https://arxiv.org/abs/2306.01708
+- Engram (hashed n-gram memory) — https://arxiv.org/abs/2601.07372
+- fastText — https://arxiv.org/abs/1607.04606

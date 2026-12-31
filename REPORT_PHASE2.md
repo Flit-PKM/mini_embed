@@ -218,6 +218,7 @@ Nothing in serving (index format, hybrid search, faster lookup) has to be in pla
 - Index format sweep (float32 / int8 / binary): CPU eval after the 2b checkpoint. No retraining.
 - BM25 hybrid (2d): retrain the 2b leader with `--sparse`, then sweep the mix. Earlier hybrid indexes were around 2 GB. Do this after 2b accuracy is known.
 - Faster search (approximate nearest neighbour) only if brute-force search is too slow on the VM. On this harness, search is ~80 ms median vs encode ~2–3 ms.
+- Hashed n-gram memory table (Engram-style): same later experiment as on the JEPA model. It applies to this baseline too. Full notes sit in the JEPA “Later” list.
 
 ---
 
@@ -352,6 +353,11 @@ E3’s harness score is the first accuracy read on the JEPA encoder alone.
 - Interleaved slices by 2b source (Wikipedia chunks, then Wikipedia pairs, then GooAQ / MS MARCO passage chunks, then those pairs), if a screening variant earned it.
 - Reversing the order of contrastive batches: likely little effect when the data is shuffled. Order only matters if batches differ on purpose, for example easy pairs first and harder pairs later (a **curriculum**). Later option, not a pre-2b test.
 - Compression, index format, hybrid search, and faster lookup: same as the baseline “Later” list, on whichever float recipe wins 2b.
+- **Hashed n-gram memory table (Engram-style).** This fits the JEPA model best, and it also applies to the baseline.
+  - **What:** DeepSeek’s Engram paper ([https://arxiv.org/abs/2601.07372](https://arxiv.org/abs/2601.07372), January 2026) adds a large lookup table next to the network. The last two or three tokens are hashed to pick a few rows of learned vectors. Those rows are gated and added at an early layer. Qwen4-35B-A3B (December 2026) ships with a ~20B-parameter version that can live in system RAM. DeepSeek reports that the table frees early layers from rebuilding familiar phrases and names, leaving more depth for meaning.
+  - **Why it fits here:** Surface detail (names, rare terms, fixed phrases) gets its own home, so the JEPA core can focus on meaning. Our largest gap to BM25 is rare-word recall: E1 rare R@10 **0.826** vs BM25 **0.961**.
+  - **Proposed experiment:** A small hashed bigram/trigram table feeding an early encoder layer through a learned gate. Same harness. Compare rare-word recall and cross-topic scores against the same model without the table.
+  - **Notes:** It is a learned table, not an editable database. The EMA target encoder would carry its own copy. Keep the table modest so it fits training memory (optimizer state for a big table is large). Related to hashed character n-grams on the input side (fastText, [https://arxiv.org/abs/1607.04606](https://arxiv.org/abs/1607.04606)).
 
 ---
 
