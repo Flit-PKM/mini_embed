@@ -64,6 +64,7 @@ E2 mixes two stories: “Did unlabeled practice help?” and “Did pair trainin
 - If E3 is weak, pretraining alone did not learn search-ready fingerprints.
 - If E3 is decent but E2 trails E1 (what the first recipe did), pair training — or **how** I ran it — may be wiping out useful weights.
 - If E3 beat E1, I would ask whether pair training is even needed.
+- If E3 shows clear topic structure (same-subject notes lining up) but weaker search scores, JEPA is learning the right shape, and the hand-off to pair training is where it is lost. The topic checks below are how I see that.
 
 Run E3 (CPU, ~15–20 minutes):
 
@@ -152,6 +153,10 @@ This is **conv-w-sw** trained only on question–passage pairs. Screening score:
 - **Test:** No extra screening run. Watch the 2b curve.
 - **Done when:** The 2b recipe says “2 epochs” or “3 epochs,” based on that curve.
 
+**GradCache for a larger pair-training batch** — see Efficiency. Batch size is a training knob: every other item in the batch is a wrong answer, so a bigger batch makes the task harder.
+
+**Checkpoint averaging and merging** — see Accuracy. After training, average saved weights instead of trusting one Wikipedia-picked checkpoint.
+
 ### Inference
 
 Nothing in serving (index format, hybrid search, faster lookup) has to be in place before 2b. Those choices need a finished float checkpoint from the big run.
@@ -164,6 +169,13 @@ Nothing in serving (index format, hybrid search, faster lookup) has to be in pla
 - **Why:** A second pair-training process ran out of memory and risked damaging checkpoints.
 - **Test:** `pgrep` / `nvidia-smi` before 2b. No model eval needed.
 - **Done when:** The 2b start notes show a free GPU.
+
+**GradCache: large contrastive batch that still fits in memory**
+
+- **What:** **GradCache** ([https://arxiv.org/abs/2101.06983](https://arxiv.org/abs/2101.06983)) splits a large batch (for example 512) into small chunks that fit in 8 GB of GPU memory, while still computing the pair-training loss over the whole batch.
+- **Why:** In contrastive training every other item in the batch acts as a wrong answer, so batch size sets how hard the task is. Today pair training uses batch 64. A larger batch gives more wrong answers per step, without needing a bigger GPU.
+- **Test:** Needs code. Screen on `data/`: current batch 64 vs a large GradCache batch. Same harness eval.
+- **Done when:** GradCache is implemented, the screening comparison is run, and the better batch size is chosen for 2b.
 
 ### Accuracy
 
@@ -180,6 +192,22 @@ Nothing in serving (index format, hybrid search, faster lookup) has to be in pla
 - **Why:** One seed cannot tell a real ~1 point gap from luck. The limitations section already says this.
 - **Test:** After 2a (and after the JEPA screening recipes), run 2–3 seeds on `data/` for the recipes that will go to 2b. Same harness eval each time.
 - **Done when:** The recipe chosen for 2b has an average score, not a single-seed score, or the gap vs the other recipe is clearly larger than ~0.01.
+
+**Checkpoint averaging (model soups)**
+
+- **What:** Average the weights of the last few checkpoints, or of runs that used different random starts. This is called a **model soup** ([https://arxiv.org/abs/2203.05482](https://arxiv.org/abs/2203.05482)). Search still uses one model; the average is free at inference.
+- **Why:** Averaging tends to help most on unfamiliar data. It also reduces dependence on picking one checkpoint from the Wikipedia check set.
+- **Test:** Cheap. Before 2b, take a screening run’s last few checkpoints (or the 2–3 seed runs) and average them. Compare the soup to the single saved checkpoint on the same harness.
+- **Done when:** The 2b recipe says whether the shipped float model is one checkpoint or a soup, based on that screening comparison.
+
+**Model merging across data groups**
+
+- **What:** Train one shared base first. Fine-tune copies on different data groups (for 2b: Wikipedia, GooAQ, StackExchange, NLI, Quora). Average the copies’ weights. The average can be weighted, for example more science if outside-topic scores lag.
+- **Why:** Mixed training can let one source dominate. Separate fine-tunes plus an average is another way to keep each source’s skill.
+- **Key condition:** Every copy must start from the **same** checkpoint. Averaging models trained separately from scratch does not work.
+- **Risk:** If two datasets pull the same weights in opposite directions, a plain average blurs both. **Task arithmetic** ([https://arxiv.org/abs/2212.04089](https://arxiv.org/abs/2212.04089)) and **TIES-merging** ([https://arxiv.org/abs/2306.01708](https://arxiv.org/abs/2306.01708)) are ways to handle that clash.
+- **Test:** Screen on `data/`: one model fine-tuned on all pair data mixed, vs the same data split into 2–3 groups, fine-tuned separately from the same base, then averaged. Same harness.
+- **Done when:** Before 2b, the recipe says whether 2b uses mixing or merging.
 
 ### Later (after the big run)
 
@@ -216,7 +244,7 @@ This is the same **conv-w-sw** shape, with a JEPA pass first. E2 screening score
 **Pretrain on broader unlabeled text**
 
 - **What:** JEPA reads plain chunks: title + body, **128 tokens**, overlap **32** ([`chunking.py`](src/mini_embed/chunking.py)). Today those chunks are Wikipedia train articles only. Pair training also sees GooAQ, NLI, MS MARCO, Natural Questions, StackExchange, and Quora.
-- **Why:** If pretraining only sees the same Wikipedia text as part of the pair data, JEPA has little new to add. The 2b mix already plans more Wikipedia and more of those other sources. Pretrain should see that broader unlabeled text too (passage text from answers and posts is enough; JEPA does not need the question side).
+- **Why:** Pretraining on the same text as the pair data is not harmful. It just adds less, because it shows the model no new information. Broader unlabeled text is where JEPA should pull ahead. The 2b mix already plans more Wikipedia and more of those other sources. Pretrain should see that broader unlabeled text too (passage text from answers and posts is enough; JEPA does not need the question side).
 - **Test:** Before 2b, extend `train_chunks.jsonl` (prepare / backfill) and run one screening pretrain on the broader text, still evaluated on the **same** harness. Never pretrain on SciFact or NFCorpus documents: those sets are the outside-topics test.
 - **Done when:** 2b pretrain chunks include more than Wikipedia train articles, the manifest records source counts and the chunk file hash, and SciFact / NFCorpus docs are still absent from train chunks.
 
@@ -248,12 +276,18 @@ Skip query-only strings (too short) and huge generic web crawls until chunking m
 - **Test:** Screening on `data/` after E3. Each pretrain is ~2+ hours on the current chunk count, so run a small set, not a full grid.
 - **Done when:** One mask setup and one anti-collapse setup are chosen for any later JEPA run.
 
-**Alternating pretrain and pair-training rounds (optional test)**
+**Interleaved training: slices, then JEPA, then pair training**
 
-- **What:** Instead of “all JEPA, then all pair training” (what E2 did: ~37k JEPA steps on the whole `train_chunks.jsonl`, then ~29k pair-training steps), take turns: a slice of unlabeled chunks, then a short pair-training round, then a new slice of text, then pair training again.
-- **Why:** A long pair-training phase can overwrite outside-topic behaviour. A long second JEPA phase can pull the model away from a good search fit. Both steps share one set of weights. Turns are a bet that I can widen what the model has read, then tighten search again after each widening. E2 does **not** prove this schedule fails: it was never run. Screening (~0.9M pairs, ~1.2M chunks) is small enough that one-block E2 was a fair first try. The ~2M run is where turns by source make more sense.
-- **Test:** After E3, one short pilot on `data/` (2 rounds, shortened steps), only if E3 shows the JEPA encoder is not useless. There is no single alternating command today. Chain `pretrain` and `train --init`, with a **new output folder per round**. Chunk slices today mean filtering JSONL or staged data dirs.
-- **Done when:** The pilot’s harness score is written next to E1 and E2, or the pilot is skipped because E3 was weak.
+- **What:** Split the data into slices. For each slice, run JEPA pretraining, then contrastive refinement (pair training), then move to the next slice. E2 did the opposite: ~37k JEPA steps on the whole `train_chunks.jsonl`, then ~29k pair-training steps at full strength.
+- **Why:** The goal is to build clearly defined topic directions from the start: notes on the same subject lining up along a shared direction, different subjects clearly apart. The hope is that the space is shaped as it grows, instead of trying to reshape it only at the end. Neither stage then drifts far before the other pulls it back. E2’s sequential recipe let full-strength pair training reshape everything after JEPA had finished.
+- **Risk:** Tug-of-war. With large blocks, each stage can partly undo the other. Smaller blocks are smoother. **Block size** (how much data sits in one slice) is a knob to note on every alternating run.
+- **Test:** After E3 and after the gentler hand-off screen, three runs on the same harness and `data/`:
+  1. **(a)** E2 as is: all JEPA, then all pair training.
+  2. **(b)** Alternating blocks per slice: JEPA on the slice, then pair training on the matching pairs, then the next slice.
+  3. **(c)** Combined loss every step: `loss = JEPA + w × contrastive`, with `w` starting low and rising over training. That is a smooth version of “meaning first.” LLM-JEPA combines losses this way ([https://arxiv.org/abs/2509.14252](https://arxiv.org/abs/2509.14252)).
+- There is no single interleaved command today. For (b), chain `pretrain` and `train --init`, with a **new output folder per round**. Chunk slices today mean filtering JSONL or staged data dirs. (c) needs a combined trainer; that is new code.
+- Screening (~0.9M pairs, ~1.2M chunks) is the right place for this comparison. E2 does **not** prove interleaving fails: it was never run. The ~2M run is where slices by source make more sense, if a screening variant earns it.
+- **Done when:** All three harness scores, plus the topic-direction logs, sit next to E1 **0.469**, and the winning schedule (and block size, for (b)) is written down. Skip the comparison only if E3 shows the JEPA encoder is not usable.
 
 **Version pretrain output folders**
 
@@ -261,6 +295,10 @@ Skip query-only strings (too short) and huge generic web crawls until chunking m
 - **Why:** The duplicate pretrain wasted ~2¼ hours and overwrote weights.
 - **Test:** Dry-run the train scripts with two different `OUT` paths. No harness eval needed.
 - **Done when:** A second pretrain cannot clobber the first, including any 2b pretrain.
+
+**GradCache on the pair-training stage** — same item as the baseline model. After JEPA, pair training still uses batch 64 unless GradCache screening picks a larger batch.
+
+**Checkpoint averaging and merging** — see Accuracy. For this model, the JEPA-pretrained checkpoint is the natural shared base for later copies.
 
 ### Inference
 
@@ -284,6 +322,8 @@ Nothing in serving has to be in place before 2b. E3 is an eval of the pretrained
 
 **One GPU job at a time** — same rule as the baseline model.
 
+**GradCache on pair training** — same screening as the baseline: batch 64 vs a large GradCache batch, same harness. Done when that comparison has chosen the 2b pair-training batch size for this model too.
+
 ### Accuracy
 
 Same two items as the baseline, because both models share the save rule and the single-seed limit:
@@ -293,11 +333,24 @@ Same two items as the baseline, because both models share the save rule and the 
 
 E3’s harness score is the first accuracy read on the JEPA encoder alone.
 
+**Topic-direction checks**
+
+- **What:** Two logs, run on E3 and on each of the three interleaving variants, across training:
+  1. Embed a few hundred Wikipedia chunks with known topics (titles or categories). Check that same-topic chunks sit closer than different-topic ones. A simple clustering score, or a 2D plot, is enough.
+  2. Share of variance carried by the top directions, plus **effective rank** and **mean pairwise cosine** (already named under anti-collapse).
+- **Why:** The goal is topic directions from the start. Pair training also pushes non-matching items apart. That spread is called **uniformity** (Wang & Isola 2020, [https://arxiv.org/abs/2005.10242](https://arxiv.org/abs/2005.10242)). The question is whether JEPA and pair training agree on the shape of the space. These logs show that. Search scores alone do not.
+- **How to read them:** If E3 shows clear topic structure but weaker search scores, JEPA is learning the right thing, and the hand-off to pair training is where it is lost. If E3 has neither topic structure nor search skill, fix pretraining before more pair-training recipes.
+- **Test:** After E3, run the checks on `jepa/best`. Then log them during (a), (b), and (c). Same Wikipedia chunks every time, so the plots compare.
+- **Done when:** E3 and each of the three variants have the clustering (or 2D) result and the rank / cosine / top-direction logs written next to the harness scores.
+
+**Checkpoint averaging and model merging** — same two items as the baseline. Extra rule for this model: every merged copy must start from the same JEPA-pretrained checkpoint (or the same post-JEPA pair-trained base). Do not average models that started from scratch on their own.
+
 ### Later (after the big run)
 
 - If a revised JEPA recipe wins screening, run pretrain on `data/phase2/` train chunks, then pair training on ~2M pairs with the chosen hand-off. Same test harness. Compare to the baseline 2b run.
 - If SciFact is still the weak spot after 2b, a small capped scientific-abstract chunk stream (PubMed or similar) is a later data trial. Not wired in the repo today. Still evaluated on the same harness. Never use SciFact / NFCorpus **test** docs as train text.
-- Alternating rounds by 2b source (Wikipedia chunks, then Wikipedia pairs, then GooAQ / MS MARCO passage chunks, then those pairs), if the screening pilot earned it.
+- Interleaved slices by 2b source (Wikipedia chunks, then Wikipedia pairs, then GooAQ / MS MARCO passage chunks, then those pairs), if a screening variant earned it.
+- Reversing the order of contrastive batches: likely little effect when the data is shuffled. Order only matters if batches differ on purpose, for example easy pairs first and harder pairs later (a **curriculum**). Later option, not a pre-2b test.
 - Compression, index format, hybrid search, and faster lookup: same as the baseline “Later” list, on whichever float recipe wins 2b.
 
 ---
@@ -307,17 +360,21 @@ E3’s harness score is the first accuracy read on the JEPA encoder alone.
 Do these in order. Stop a JEPA step only when its own “done when” says the encoder is not worth more GPU — then still finish the baseline items.
 
 1. Run **E3** and rank it with E1 and E2.
-2. Make pretrain output folders unique so a second run cannot overwrite the first.
-3. Check the GPU is free before every long job.
-4. Implement checkpoint saving that blends Wikipedia checks with a small fixed BEIR sample.
-5. Screen baseline learning rate and temperature on `data/` (2a).
-6. If E3 is usable: screen a gentler JEPA hand-off (`1e-4`, fewer epochs, or frozen lower layers at first).
-7. Strengthen JEPA anti-collapse (larger effective batch, accumulation, or a shorter projection) and log effective rank and mean pairwise cosine.
-8. Screen a small E4 / E5 set (anti-collapse and masking) if step 6 is still in play.
-9. Build broader unlabeled train chunks for JEPA (2b sources; never SciFact / NFCorpus docs).
-10. Optional: one short alternating-rounds pilot on `data/`.
-11. Re-run the recipes that will go to 2b with 2–3 seeds.
-12. Start **2b** (~2M pairs) with the written recipes. Leave compression, index format, and BM25 hybrid until after that run.
+2. Run the topic-direction checks on E3 (same-topic vs different-topic closeness, top-direction variance, effective rank, mean pairwise cosine).
+3. Make pretrain output folders unique so a second run cannot overwrite the first.
+4. Check the GPU is free before every long job.
+5. Implement checkpoint saving that blends Wikipedia checks with a small fixed BEIR sample.
+6. Screen baseline learning rate and temperature on `data/` (2a).
+7. Implement GradCache and screen pair-training batch 64 vs a large GradCache batch on `data/`. Use the winner for both models’ 2b pair training.
+8. If E3 is usable: screen a gentler JEPA hand-off (`1e-4`, fewer epochs, or frozen lower layers at first).
+9. If E3 is usable: three-way interleaving comparison on `data/` — (a) E2 sequential, (b) alternating blocks per slice (note block size), (c) combined loss with rising `w`. Log the topic checks on each.
+10. Strengthen JEPA anti-collapse (larger effective batch, accumulation, or a shorter projection) and keep logging effective rank and mean pairwise cosine.
+11. Screen a small E4 / E5 set (anti-collapse and masking) if step 8 is still in play.
+12. Build broader unlabeled train chunks for JEPA (2b sources; never SciFact / NFCorpus docs). Same-text pretrain is allowed; broader text is where JEPA should add more.
+13. Screen checkpoint averaging (last few checkpoints or different-seed runs) on `data/`.
+14. Screen mixed pair training vs 2–3 group fine-tunes from the same base, then averaged. For the JEPA model, that base is the JEPA checkpoint. Decide mixing vs merging for 2b.
+15. Re-run the recipes that will go to 2b with 2–3 seeds.
+16. Start **2b** (~2M pairs) with the written recipes. Leave compression, index format, BM25 hybrid, and contrastive-batch curriculum until after that run.
 
 ---
 
