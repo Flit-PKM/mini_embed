@@ -39,6 +39,6 @@ Eval + rank (CPU):
   ./scripts/eval_phase1_1_combos.sh
   uv run python scripts/accuracy_from_eval.py --same-harness-only ${PHASE1_1_DIR}/*-eval.json
 
-Compare to float (0.430) and Phase 1 singles in REPORT.md.
+Compare to float (0.430) and Phase 1 singles in REPORT_PHASE1.md.
 
 EOF

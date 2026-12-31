@@ -2,7 +2,7 @@
 
 This project turns text into **search fingerprints**: lists of numbers where **similar meaning → similar numbers**. A question and a note chunk each get one fingerprint; search ranks chunks by how close the question’s fingerprint is to each chunk’s.
 
-Phase 1 trained dozens of **near-identical pipelines** that each change **one** design choice. That way we can say “this knob helped on Wikipedia titles” or “this knob hurt on medical abstracts” without guessing. Results live in [REPORT.md](REPORT.md); process in [PHASES.md](PHASES.md); commands in [RUNBOOK.md](RUNBOOK.md).
+Phase 1 trained dozens of **near-identical pipelines** that each change **one** design choice. That way we can say “this knob helped on Wikipedia titles” or “this knob hurt on medical abstracts” without guessing. Results live in [REPORT_PHASE1.md](REPORT_PHASE1.md); process in [PHASES.md](PHASES.md); commands in [RUNBOOK.md](RUNBOOK.md).
 
 Below we follow **one path from raw text to a searchable vector**, explain **why each stage exists**, **how it behaves**, and what each **named variant** is trying to learn.
 
@@ -379,12 +379,12 @@ Phase 1 picked isolated winners (e.g. **convstem**, **relpos**, **pool-attn**, *
 | Depth/width | 4×256 (suffix `d`) or `--dim 384 --n-layers 6` (suffix `w`) |
 | FFN | `--swiglu` (suffix `sw`) or `--no-ffn` (suffix `nf`) |
 
-Runs: `artifacts/phase1_1/<id>/` via [`scripts/phase1_1_combo_entries.sh`](scripts/phase1_1_combo_entries.sh). Compare to **`float`** (0.430) and Phase 1 singles in [REPORT.md](REPORT.md); 1.1 results are ranked separately (see [PHASES.md](PHASES.md)).
+Runs: `artifacts/phase1_1/<id>/` via [`scripts/phase1_1_combo_entries.sh`](scripts/phase1_1_combo_entries.sh). Compare to **`float`** (0.430) and Phase 1 singles. Results: [REPORT_PHASE1.md](REPORT_PHASE1.md#phase-11--combinations).
 
 ---
 
 ## How Phase 1 uses all of this
 
-Each Phase **1** named run isolates **one** knob; [REPORT.md](REPORT.md) groups results by pipeline stage (**`float` listed first** in each section) and gives an **overall ranking**. Phase **1.1** is the factorial above. Phase **2** locks what you ship (float vs ternary-full, hybrid sparse weight, export bundle). [SCALE.md](SCALE.md) retrains that lock on longer chunks—**different harness**, not comparable scores to Phase 1 without matching data and length.
+Each Phase **1** named run isolates **one** knob; [REPORT_PHASE1.md](REPORT_PHASE1.md) groups results by pipeline stage (**`float` listed first** in each section) and gives an **overall ranking**. Phase **1.1** is the factorial above. Phase **2** locks what you ship (float vs ternary-full, hybrid sparse weight, export bundle). [SCALE.md](SCALE.md) retrains that lock on longer chunks—**different harness**, not comparable scores to Phase 1 without matching data and length.
 
 When reading numbers, only compare models trained and evaluated on the **same harness** (`data/` @ 128 for Phase 1). The pipeline stages above are the vocabulary for those rows—**what** changed, **why** we tried it, and **how** it alters the path from text to fingerprint.

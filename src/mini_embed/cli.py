@@ -8,12 +8,20 @@ from pathlib import Path
 
 from mini_embed.bundle import export_bundle, load_production_embedder
 from mini_embed.config import MAX_LEN, VOCAB_SIZE, ModelConfig
-from mini_embed.data import prepare_dataset, read_jsonl
+from mini_embed.data import backfill_train_chunks, prepare_dataset, read_jsonl
 from mini_embed.eval import run_eval, run_untrained_eval
 from mini_embed.infer import Embedder, Index
 from mini_embed.log import get_logger, setup_logging
 from mini_embed.pipeline import embed_query as pipeline_embed_query
 from mini_embed.pipeline import index_note as pipeline_index_note
+from mini_embed.pretrain import (
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_MASK_RATIO,
+    DEFAULT_VICREG_COV,
+    DEFAULT_VICREG_VAR,
+    pretrain,
+    smoke_pretrain,
+)
 from mini_embed.train import smoke_ternary, smoke_train, train
 
 
@@ -32,6 +40,8 @@ def _default_log_file(args: argparse.Namespace) -> Path | None:
         return args.out / "prepare.log"
     if args.cmd == "train":
         return _train_out(args) / "train.log"
+    if args.cmd == "pretrain":
+        return args.out / "pretrain.log"
     if args.cmd == "eval":
         return args.out.with_suffix(".log")
     if args.cmd == "index":
@@ -141,6 +151,51 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--queue-size", type=int, default=0)
     p_train.add_argument("--val-queries", type=int, default=512)
     p_train.add_argument("--extra-pairs", type=Path, default=None)
+
+    p_backfill = sub.add_parser(
+        "backfill-train-chunks",
+        help="write train_chunks.jsonl for an existing data dir (re-streams Wikipedia)",
+        parents=[common],
+    )
+    p_backfill.add_argument("--data", type=Path, default=Path("data"))
+    p_backfill.add_argument("--max-articles", type=int, default=None)
+    p_backfill.add_argument("--max-len", type=int, default=None)
+
+    p_pre = sub.add_parser("pretrain", help="JEPA self-supervised pretrain", parents=[common])
+    p_pre.add_argument("--data", type=Path, default=Path("data"))
+    p_pre.add_argument("--out", type=Path, default=Path("artifacts/phase2/conv-w-sw/jepa"))
+    p_pre.add_argument("--init", type=Path, default=None)
+    _add_model_arch_args(p_pre)
+    p_pre.add_argument("--epochs", type=int, default=1)
+    p_pre.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_BATCH_SIZE,
+        help="default 32 for 8GB VRAM on conv-w-sw",
+    )
+    p_pre.add_argument("--lr", type=float, default=3e-4)
+    p_pre.add_argument("--max-steps", type=int, default=None)
+    p_pre.add_argument("--eval-every", type=int, default=500)
+    p_pre.add_argument("--seed", type=int, default=42)
+    p_pre.add_argument("--device", default=None)
+    p_pre.add_argument("--optimizer", choices=["adam", "adamw"], default="adamw")
+    p_pre.add_argument("--weight-decay", type=float, default=0.01)
+    p_pre.add_argument("--mask-ratio", type=float, default=DEFAULT_MASK_RATIO)
+    p_pre.add_argument("--vicreg-weight", type=float, default=1.0)
+    p_pre.add_argument("--vicreg-var", type=float, default=DEFAULT_VICREG_VAR)
+    p_pre.add_argument("--vicreg-cov", type=float, default=DEFAULT_VICREG_COV)
+    p_pre.add_argument("--val-queries", type=int, default=512)
+
+    p_smoke_j = sub.add_parser(
+        "smoke-pretrain",
+        help="short JEPA pretrain steps (needs train_chunks.jsonl)",
+        parents=[common],
+    )
+    p_smoke_j.add_argument("--data", type=Path, default=Path("data"))
+    p_smoke_j.add_argument("--device", default=None)
+    p_smoke_j.add_argument("--steps", type=int, default=2)
+    p_smoke_j.add_argument("--seed", type=int, default=0)
+    _add_model_arch_args(p_smoke_j)
 
     p_smoke = sub.add_parser(
         "smoke-train",
@@ -287,6 +342,57 @@ def _run(args: argparse.Namespace, log) -> None:
         for handler in get_logger().handlers:
             handler.flush()
         os._exit(0)
+
+    if args.cmd == "backfill-train-chunks":
+        stats = backfill_train_chunks(
+            args.data,
+            max_articles=args.max_articles,
+            max_len=args.max_len,
+        )
+        print(json.dumps(stats, indent=2))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        for handler in get_logger().handlers:
+            handler.flush()
+        os._exit(0)
+
+    if args.cmd == "smoke-pretrain":
+        smoke_pretrain(
+            args.data,
+            cfg=_cfg_from_train_args(args),
+            sphere=not args.no_sphere,
+            device=args.device,
+            steps=args.steps,
+            seed=args.seed,
+        )
+        print("smoke pretrain ok")
+        return
+
+    if args.cmd == "pretrain":
+        path = pretrain(
+            data_dir=args.data,
+            out_dir=args.out,
+            init=args.init,
+            sphere=not args.no_sphere,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            max_steps=args.max_steps,
+            seed=args.seed,
+            eval_every=args.eval_every,
+            device=args.device,
+            cfg=_cfg_from_train_args(args),
+            optimizer=args.optimizer,
+            weight_decay=args.weight_decay,
+            mask_ratio=args.mask_ratio,
+            vicreg_weight=args.vicreg_weight,
+            vicreg_var=args.vicreg_var,
+            vicreg_cov=args.vicreg_cov,
+            val_queries=args.val_queries,
+        )
+        log.info("saved pretrain checkpoint %s", path)
+        print(f"saved {path}")
+        return
 
     if args.cmd == "smoke-train":
         if args.stage == "ternary":

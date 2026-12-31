@@ -383,7 +383,10 @@ class SphereEncoder(nn.Module):
         return h, pad_mask, input_ids
 
     def token_states(
-        self, input_ids: torch.Tensor, pad_mask: torch.Tensor
+        self,
+        input_ids: torch.Tensor,
+        pad_mask: torch.Tensor,
+        token_embeds: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq = input_ids.shape
         if seq > self.cfg.max_len:
@@ -391,7 +394,7 @@ class SphereEncoder(nn.Module):
         if self.cfg.mixer == "hash":
             return self._hash_states(input_ids, pad_mask), pad_mask, input_ids
         pos = torch.arange(seq, device=input_ids.device).unsqueeze(0).expand(bsz, seq)
-        h = self.tok(input_ids)
+        h = token_embeds if token_embeds is not None else self.tok(input_ids)
         if self.pos is not None:
             h = h + self.pos(pos)
         if self.seq_rel_pos is not None:

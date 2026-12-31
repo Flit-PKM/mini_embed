@@ -22,11 +22,11 @@ I am not collecting random ablations. I am trying to **earn** a single encoder d
 
 ## How I am running the science
 
-The encoder is a **pipeline**—pieces of text, mix them, optionally blur locals first, go deeper, squash to one vector, normalize. Phase **1** changes **one** thing per train so I can blame or credit it ([REPORT.md](REPORT.md) is organized by pipeline stage; every section leads with **`float`** default). Phase **1.1** is an **8-run factorial** on a fixed winner stack (`convstem` + `relpos` + `pool-attn`, then conv/linear × default/wide × swiglu/no-ffn). Phase **2** tunes training and inference for the top 3–4 finalists and locks the one with the highest ceiling. That includes a JEPA pretrain comparison on the Phase 1.1 winner / finalists ([JEPA.md](JEPA.md)): self-supervised pretrain, then the existing contrastive `train --init` path, judged on the same harness. **Scale** retrains that lock on more data and 256-token chunks. The full plan is in [ROADMAP.md](ROADMAP.md).
+The encoder is a **pipeline**—pieces of text, mix them, optionally blur locals first, go deeper, squash to one vector, normalize. Phase **1** changes **one** thing per train so I can blame or credit it ([REPORT_PHASE1.md](REPORT_PHASE1.md) is organized by pipeline stage; every section leads with **`float`** default). Phase **1.1** is an **8-run factorial** on a fixed winner stack (`convstem` + `relpos` + `pool-attn`, then conv/linear × default/wide × swiglu/no-ffn). Phase **2** tunes training and inference for **conv-w-sw** and locks settings before scale-up. That includes a JEPA pretrain comparison on **conv-w-sw** ([JEPA.md](JEPA.md)): self-supervised pretrain, then the existing contrastive `train --init` path, judged on the same harness. **Scale** retrains that lock on more data and 256-token chunks. The full plan is in [ROADMAP.md](ROADMAP.md).
 
 I wrote up every Phase 1 knob in [ARCHITECTURES.md](ARCHITECTURES.md): what it is, why I tried it, how it changes the path from text to vector.
 
-Phase 1 grid is **trained and eval’d** on `data/` @128. Rankings: [REPORT.md](REPORT.md#overall-ranking-all-single-flag-runs). Headline: **wide** (0.455 accuracy), **convstem** best ~21M class (0.450), **BM25** still 0.590.
+Phase 1 and Phase 1.1 are **trained and eval’d** on `data/` @128. Rankings: [REPORT_PHASE1.md](REPORT_PHASE1.md). Phase 1 headline: **wide** 0.455, **convstem** 0.450, **BM25** 0.590. Phase 1.1 headline: **conv-w-sw** 0.469, **linear-w-sw** 0.464, **conv-w-nf** 0.455.
 
 ---
 
@@ -35,17 +35,17 @@ Phase 1 grid is **trained and eval’d** on `data/` @128. Rankings: [REPORT.md](
 **Done (for now)**
 
 - Phase 1 train + CPU eval + rank (`accuracy_from_eval.py --same-harness-only`).
-- [REPORT.md](REPORT.md) Phase 1 tables (pipeline sections + overall ranking).
+- Phase 1.1 train + CPU eval. Rankings are in [REPORT_PHASE1.md](REPORT_PHASE1.md#phase-11--combinations).
+- Phase 2 **E2** (JEPA pretrain → contrastive FT): harness **0.459** vs E1 **conv-w-sw** **0.469** — [REPORT_PHASE2.md](REPORT_PHASE2.md).
 
-**In progress / next**
+**Next**
 
-- **Phase 1.1** — `./scripts/train_phase1_1_combos.sh` → `artifacts/phase1_1/`; `./scripts/eval_phase1_1_combos.sh` ([PHASES.md](PHASES.md#phase-11-factorial-decision)).
-- **Phase 2** — tune training, compression, and search for each of the top 3–4 finalists, including the JEPA pretrain comparison ([JEPA.md](JEPA.md)), then lock one ([ROADMAP.md](ROADMAP.md)).
+- **Phase 2** — **E3** eval (`jepa/best` without FT), then **2a–2d** on **conv-w-sw** ([ROADMAP.md](ROADMAP.md)). JEPA spec: [JEPA.md](JEPA.md). Linear-w-sw LR check: [REPORT_PHASE1.md](REPORT_PHASE1.md#learning-rate-check-for-linear-w-sw).
 - **Scale** the locked winner on ~4–5M pairs ([SCALE.md](SCALE.md)), then export and ship it.
 
 **Not the focus of this page**
 
-- Score tables and “who won” narratives → [REPORT.md](REPORT.md).
+- Score tables and “who won” narratives → [REPORT_PHASE1.md](REPORT_PHASE1.md), Phase 2 → [REPORT_PHASE2.md](REPORT_PHASE2.md).
 - Copy-paste commands → [RUNBOOK.md](RUNBOOK.md).
 
 ---
@@ -56,7 +56,7 @@ Phase 1 grid is **trained and eval’d** on `data/` @128. Rankings: [REPORT.md](
 | --- | --- |
 | **1** | If I change only *this* part of the pipeline, does accuracy move on the standard harness? |
 | **1.1** | Fixed winner stack + 2×2×2 sweep (mixer, width, FFN)—does synergy beat singles? |
-| **2** | After tuning each finalist (and the JEPA pretrain comparison), which one has the highest ceiling? |
+| **2** | On **conv-w-sw**, do JEPA + training/inference tweaks beat the Phase 1.1 baseline (0.469)? |
 | **Scale** | Same stack, bigger snapshot—does it hold up at 256 tokens? |
 
 ---
@@ -67,7 +67,8 @@ Phase 1 grid is **trained and eval’d** on `data/` @128. Rankings: [REPORT.md](
 | --- | --- |
 | [ARCHITECTURES.md](ARCHITECTURES.md) | Pipeline story + every Phase 1 variant |
 | [PHASES.md](PHASES.md) | Accuracy formula, phases, ship recipe |
-| [REPORT.md](REPORT.md) | Phase 1 results (single-flag grid) |
+| [REPORT_PHASE1.md](REPORT_PHASE1.md) | Phase 1 and Phase 1.1 results |
+| [REPORT_PHASE2.md](REPORT_PHASE2.md) | Phase 2 results (partial) |
 | [JEPA.md](JEPA.md) | Phase 2 JEPA pretrain spec |
 | [SCALE.md](SCALE.md) | Prod-length harness |
 | [RUNBOOK.md](RUNBOOK.md) | Commands |

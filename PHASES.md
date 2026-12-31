@@ -8,9 +8,9 @@ Architecture selection and scale-up use **different data harnesses**. Only compa
 
 | Phase | Goal | `--data` | Status |
 | --- | --- | --- | --- |
-| **1** | One architectural flag per run | `data/` (100k, len 128) | Done → [REPORT.md](REPORT.md#overall-ranking-all-single-flag-runs) |
-| **1.1** | 2×2×2 factorial on fixed winner stack | `data/` | In progress → [§ Phase 1.1](#phase-11-factorial-decision) below |
-| **2** | Tune training and inference for the top 3–4 finalists (including a JEPA pretrain comparison), then lock one | `data/`, then ~2M pairs | After 1.1 eval + rank → [§ Phase 2](#phase-2-tune-each-finalist) · [ROADMAP.md](ROADMAP.md) · [JEPA.md](JEPA.md) |
+| **1** | One architectural flag per run | `data/` (100k, len 128) | Done → [REPORT_PHASE1.md](REPORT_PHASE1.md#overall-ranking-all-single-flag-runs) |
+| **1.1** | 2×2×2 factorial on fixed winner stack | `data/` | Done → [REPORT_PHASE1.md](REPORT_PHASE1.md#phase-11--combinations) |
+| **2** | Tune **conv-w-sw** (JEPA pretrain comparison, training/inference screen, lock) | `data/`, then ~2M pairs | In progress → [REPORT_PHASE2.md](REPORT_PHASE2.md) · [ROADMAP.md](ROADMAP.md) · [JEPA.md](JEPA.md) |
 | **Scale** | Retrain chosen stack only | ~4–5M pairs, len 256 | Exploratory → [SCALE.md](SCALE.md) |
 
 ## Accuracy ranking
@@ -37,7 +37,8 @@ BEIR counts twice; rare is in-domain Wikipedia (not cross-topic). Encode ms and 
 | [README.md](README.md) | Project overview + headline results |
 | [ARCHITECTURES.md](ARCHITECTURES.md) | Pipeline and Phase 1 variants |
 | [PHASES.md](PHASES.md) | This file |
-| [REPORT.md](REPORT.md) | Phase 1 single-flag results only |
+| [REPORT_PHASE1.md](REPORT_PHASE1.md) | Phase 1 and Phase 1.1 results |
+| [REPORT_PHASE2.md](REPORT_PHASE2.md) | Phase 2 results (JEPA E1–E3, partial) |
 | [JEPA.md](JEPA.md) | Phase 2 JEPA pretrain spec (E1–E6) |
 | [SCALE.md](SCALE.md) | Scale pipeline + prod-len256 eval |
 | [RUNBOOK.md](RUNBOOK.md) | All commands |
@@ -51,12 +52,12 @@ BEIR counts twice; rare is in-domain Wikipedia (not cross-topic). Encode ms and 
 
 Artifacts: `artifacts/phase1_1/<id>/`; scripts `./scripts/train_phase1_1_combos.sh`, `./scripts/eval_phase1_1_combos.sh`. `--rel-pos` with conv/linear uses sequence-level relative bias ([ARCHITECTURES.md](ARCHITECTURES.md#relpos)).
 
-After rank: shortlist 3–4 finalists, tune each in Phase **2**, and **Scale** the winner on a larger dataset ([ROADMAP.md](ROADMAP.md)).
+After rank: Phase **2** is **conv-w-sw** only. The [linear-w-sw LR check](REPORT_PHASE1.md#learning-rate-check-for-linear-w-sw) did not beat the `3e-4` baseline or **conv-w-sw**; linear is dropped.
 
-## Phase 2 (tune each finalist)
+## Phase 2 (tune conv-w-sw)
 
-Freeze each finalist's architecture. Same tuning budget per finalist. Runs under `artifacts/phase2/<finalist>/`. Full sequence: [ROADMAP.md](ROADMAP.md#phase-2--tune-each-finalist).
+Finalist: **conv-w-sw** @ 0.469. Runs under `artifacts/phase2/conv-w-sw/`. LR-check artifacts: `artifacts/phase2/linear-w-sw-lr/`. Full sequence: [ROADMAP.md](ROADMAP.md#phase-2--tune-conv-w-sw).
 
-**JEPA pretrain comparison** is part of this phase, run on the Phase 1.1 winner / finalists. Spec: [JEPA.md](JEPA.md). Proposed `pretrain` writes a checkpoint that existing `train --init` loads; stage 2 is the current InfoNCE recipe (`queue_size` defaults to 0). Rank E1–E6 on the same `data/` @128 harness as Phase 1.1 (`eval --device cpu`, composite accuracy, BM25 on the scoreboard). All JEPA hyperparameters in that spec are starting points; there are no JEPA scores yet.
+**JEPA pretrain comparison** is part of this phase on **conv-w-sw**. Spec + CLI: [JEPA.md](JEPA.md). `pretrain` writes a checkpoint that `train --init` loads; needs `train_chunks.jsonl` from `prepare` or `backfill-train-chunks`. Stage 2 is the current InfoNCE recipe (`queue_size` defaults to 0). Rank E1–E6 on the same `data/` @128 harness as Phase 1.1 (`eval --device cpu`, composite accuracy, BM25 on the scoreboard). **E2** (pretrain → FT) is done and **trails E1** — see [REPORT_PHASE2.md](REPORT_PHASE2.md#results-e2-pretrain--pair-training-vs-e1-pair-training-only). **E3** (pretrain-only eval) is still open.
 
 Screening stays on `data/`. Confirmation on ~2M pairs, ternary, and inference tuning follow the roadmap.

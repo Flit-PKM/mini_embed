@@ -102,20 +102,17 @@ def test_wiki_eval_rows_include_lead_and_rare_tokens():
     ]
 
 
-def test_train_articles_skip_chunk_materialization():
+def test_train_articles_emit_chunks_for_jepa():
     tok = train_bpe(["Rareium Notes lead text " * 20], vocab_size=320)
     row = {
         "id": "0",
         "title": "Rareium Notes",
         "text": "Rareium Notes is a long enough article body. " * 20,
     }
-    # Force a train bucket if needed by scanning ids; split is hashed.
     record = _article_pairs_and_chunks(tok, row)
     assert record is not None
     split, pairs, chunks = record
     assert pairs
     assert all(pair["source"] != "wikipedia-view" for pair in pairs)
-    if split == "train":
-        assert chunks == []
-    else:
-        assert chunks
+    assert chunks
+    assert chunks[0]["text"]

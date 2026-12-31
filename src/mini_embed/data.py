@@ -253,16 +253,15 @@ def _article_pairs_and_chunks(
             }
         )
     chunks: list[dict] = []
-    if split != "train":
-        for i, window in enumerate(windows):
-            chunks.append(
-                {
-                    "id": f"{article_id}:{i}",
-                    "article": article_id,
-                    "title": title,
-                    "text": tokenizer.decode(window),
-                }
-            )
+    for i, window in enumerate(windows):
+        chunks.append(
+            {
+                "id": f"{article_id}:{i}",
+                "article": article_id,
+                "title": title,
+                "text": tokenizer.decode(window),
+            }
+        )
     return split, pairs, chunks
 
 
@@ -572,6 +571,45 @@ def rare_train_pairs(
     return rows
 
 
+def backfill_train_chunks(
+    data_dir: Path,
+    max_articles: int | None = None,
+    max_len: int | None = None,
+) -> dict:
+    """Write train_chunks.jsonl for an existing data dir (tokenizer + manifest unchanged)."""
+    ensure_logging()
+    tok_path = data_dir / "tokenizer.json"
+    manifest_path = data_dir / "manifest.json"
+    if not tok_path.is_file():
+        raise FileNotFoundError(f"missing {tok_path}")
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        max_articles = int(max_articles or manifest.get("max_articles") or 100_000)
+        max_len = int(max_len or manifest.get("max_len") or MAX_LEN)
+    else:
+        max_articles = int(max_articles or 100_000)
+        max_len = int(max_len or MAX_LEN)
+    tokenizer = ByteBPE.load(tok_path)
+    wiki = _load("wikipedia")
+    cached: list[dict] = []
+    for row in wiki:
+        title = (row.get("title") or "").strip()
+        text = (row.get("text") or "").strip()
+        if len(text) < 200 or not title:
+            continue
+        cached.append({"title": title, "text": text, "id": str(row.get("id") or title)})
+        if len(cached) >= max_articles:
+            break
+    _pairs, wiki_chunks = wikipedia_pairs_and_chunks(
+        tokenizer, max_articles=max_articles, max_len=max_len, articles=cached
+    )
+    out_path = data_dir / "train_chunks.jsonl"
+    n = _write_jsonl(out_path, wiki_chunks["train"])
+    stats = {"train_chunks": n, "path": str(out_path.name)}
+    log.info("backfill train_chunks done n=%s -> %s", n, out_path)
+    return stats
+
+
 def prepare_dataset(
     out_dir: Path = DATA_DIR,
     max_articles: int = 100_000,
@@ -664,6 +702,7 @@ def prepare_dataset(
     files = {
         "pairs_train": out_dir / "pairs_train.jsonl",
         "pairs_val": out_dir / "pairs_val.jsonl",
+        "train_chunks": out_dir / "train_chunks.jsonl",
         "test_chunks": out_dir / "test_chunks.jsonl",
         "val_chunks": out_dir / "val_chunks.jsonl",
         "wiki_eval": out_dir / "wiki_eval.jsonl",
@@ -673,6 +712,7 @@ def prepare_dataset(
     stats = {
         "train_pairs": _write_jsonl(files["pairs_train"], train_pairs),
         "val_pairs": _write_jsonl(files["pairs_val"], val_pairs),
+        "train_chunks": _write_jsonl(files["train_chunks"], wiki_chunks["train"]),
         "test_chunks": _write_jsonl(files["test_chunks"], wiki_chunks["test"]),
         "val_chunks": _write_jsonl(files["val_chunks"], wiki_chunks["val"]),
         "wiki_eval": _write_jsonl(

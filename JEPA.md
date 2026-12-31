@@ -1,8 +1,29 @@
 # JEPA pretraining — Phase 2 design
 
-*Lab notebook for a self-supervised stage I want to try before contrastive fine-tuning. Spec only: nothing here is trained yet. Every hyperparameter below is a starting point to tune.*
+*Lab notebook for a self-supervised stage before contrastive fine-tuning.*
 
-Phase map: [PHASES.md](PHASES.md). Plan: [ROADMAP.md](ROADMAP.md). Pipeline glossary: [ARCHITECTURES.md](ARCHITECTURES.md). Commands that already exist: [RUNBOOK.md](RUNBOOK.md).
+Phase map: [PHASES.md](PHASES.md). Plan: [ROADMAP.md](ROADMAP.md). Pipeline glossary: [ARCHITECTURES.md](ARCHITECTURES.md). Commands: [RUNBOOK.md](RUNBOOK.md).
+
+---
+
+## Implemented (code + defaults)
+
+| Piece | Location / choice |
+| --- | --- |
+| **Train chunks** | `prepare` writes `train_chunks.jsonl`; existing dirs: `backfill-train-chunks` |
+| **Pretrain** | [`src/mini_embed/pretrain.py`](src/mini_embed/pretrain.py), CLI `python -m mini_embed pretrain` |
+| **JEPA distance** | `1 − cosine` on L2-normalized span targets (matches search geometry) |
+| **Anti-collapse** | **VICReg** on `z_pred` — batch **32** &lt; dim **384** on conv-w-sw; log-det skipped |
+| **Batch size** | **32** default (8GB VRAM: context + EMA target + predictor; contrastive `train` stays 64) |
+| **Masking** | Learned `mask_token` after `tok`; contiguous span, **25%** of non-pad length |
+| **Target** | EMA `SphereEncoder`, mean-pool token states over masked span, L2 norm |
+| **Context** | Masked embeddings → full tower → existing **attn pool** → 2-layer MLP predictor (+ span position) |
+| **EMA** | Start **0.996**, cosine schedule → **1.0** over the run |
+| **Checkpoint** | `best/` = context encoder only (`train --init`); `jepa_aux.pt` = EMA + predictor + mask (resume only) |
+| **Val during pretrain** | Same **0.4× title + 0.6× rare** Wikipedia val recall as `train` |
+| **Scripts** | [`scripts/train_phase2_jepa.sh`](scripts/train_phase2_jepa.sh), [`scripts/train_phase2_jepa_ft.sh`](scripts/train_phase2_jepa_ft.sh) |
+
+Same-harness JEPA scores: **E2** done ([REPORT_PHASE2.md](REPORT_PHASE2.md#results-e2-pretrain--pair-training-vs-e1-pair-training-only)); **E3** pretrain-only eval not run yet ([why E3](REPORT_PHASE2.md#why-e3-exists)).
 
 ---
 
@@ -12,13 +33,13 @@ I want the encoder to learn broad meaning from **plain unlabeled text** before t
 
 Everything still gets judged on the existing same-harness eval: SciFact / NFCorpus nDCG@10, Wikipedia title and rare R@10, composite [accuracy](PHASES.md#accuracy-ranking), BM25 on the scoreboard. Same `data/` harness, seed 42, `eval --device cpu`. **Same harness or no rank.**
 
-Where I am starting from: Phase 1 best neural accuracy **0.455** (`wide`) vs BM25 **0.590** ([REPORT.md](REPORT.md#overall-ranking-all-single-flag-runs)). Phase **1.1** (2×2×2 on `--conv-stem --rel-pos --pool attn`) is still in eval. Phase **2** tunes the top 3–4 finalists, then locks one. This JEPA comparison is part of that Phase 2 plan, run on the Phase 1.1 winner / finalists.
+Where I am starting from: Phase 1 best neural accuracy **0.455** (`wide`) vs BM25 **0.590** ([REPORT_PHASE1.md](REPORT_PHASE1.md#overall-ranking-all-single-flag-runs)). Phase **1.1** is done: **conv-w-sw** leads at **0.469** ([REPORT_PHASE1.md](REPORT_PHASE1.md#phase-11--combinations)). The linear-w-sw LR check did not advance linear ([REPORT_PHASE1.md](REPORT_PHASE1.md#learning-rate-check-for-linear-w-sw)). Phase **2** tunes **conv-w-sw** only. This JEPA comparison is part of that plan.
 
 ---
 
 ## How it plugs into the existing code
 
-I reuse what already ships. New pieces stay proposals until I write them.
+I reuse what already ships; see **Implemented** above for what landed in the repo.
 
 ### Context encoder
 
@@ -52,7 +73,7 @@ uv run python -m mini_embed train --stage float --init artifacts/phase2/<finalis
 
 Starting point for stage 2: shorter schedule and/or lower LR than the Phase 1 recipe (`3e-4`, batch 64, 2 epochs). Exact values wait on a run.
 
-`queue_size` on `train` **defaults to 0**. The Phase 1 `float-queue` row scored **0.308** and was dropped ([REPORT.md](REPORT.md), [ROADMAP.md](ROADMAP.md)). Stage 2 is **InfoNCE**; the negative queue stays optional (`--queue-size`).
+`queue_size` on `train` **defaults to 0**. The Phase 1 `float-queue` row scored **0.308** and was dropped ([REPORT_PHASE1.md](REPORT_PHASE1.md), [ROADMAP.md](ROADMAP.md)). Stage 2 is **InfoNCE**; the negative queue stays optional (`--queue-size`).
 
 Also allow a **pretrain-only** eval: skip stage 2, run the existing `eval` on the JEPA context encoder, and see whether cosine search still needs the contrastive pass.
 
@@ -70,19 +91,17 @@ Serving and eval already share one chunk policy: `chunk_token_ids` / `chunk_note
 
 ---
 
-## New pieces (proposals)
-
-None of these exist yet. Names below are the ones I would add.
+## Pieces (reference)
 
 | Piece | Role |
 | --- | --- |
-| Masked-span text dataset | Unlabeled chunks from the same Wikipedia sample / tokenizer as `data/`. Yield context ids (spans replaced at embed time), target span ids or full-chunk ids, span positions, pad masks. |
-| Learned mask vector | One `dim`-vector, applied after `tok`, only during pretrain. Dropped at export; serving never sees it. |
-| Predictor | Small: 1–2 layer MLP, or a tiny transformer. Maps context representation **plus span position** to a predicted target embedding of size `cfg.dim`. |
-| EMA target | Copy of `SphereEncoder`, momentum schedule as above. |
-| JEPA loss + anti-collapse | Distance between predicted and target embeddings, plus a collapse term (next section). |
-| Collapse monitors | Logged every N steps into the pretrain `metrics.jsonl`. |
-| `pretrain` command | New CLI next to `train`, e.g. `python -m mini_embed pretrain --data data --out artifacts/phase2/<finalist>/jepa` with the finalist’s architecture flags. Writes a `train --init`-compatible checkpoint. |
+| Masked-span text dataset | `train_chunks.jsonl`; `ChunkTextDataset` + span sampling in `collate_jepa`. |
+| Learned mask vector | `JEPAModule.mask_token`; not saved in serving checkpoint. |
+| Predictor | `JEPAPredictor`: MLP on pooled context + normalized span endpoints. |
+| EMA target | `target_encoder` deep copy; `ema_update` each step. |
+| JEPA loss + anti-collapse | `jepa_cosine_loss` + `vicreg_loss` (weights CLI: `--vicreg-weight`, `--vicreg-var`, `--vicreg-cov`). |
+| Collapse monitors | `mean_cosine`, `eff_rank`, `dim_std_mean` every 50 steps in `metrics.jsonl`. |
+| `pretrain` command | `python -m mini_embed pretrain …` → `train --init …/best`. |
 
 Optional, later: a light reconstruction head (weak decoder or bag-of-words) at small weight. Strong reconstruction pulls vectors toward surface detail; keep the weight small or leave it off.
 
@@ -174,7 +193,7 @@ Screen on `data/` first. If a JEPA recipe wins, carry it into the ~2M-pair confi
 - **Collapse.** JEPA can map everything to one point. Log-det, VICReg, SIGReg, and the monitors above are the defense; none of them have been run here.
 - **Batch 64 vs dim 256/384.** Log-det on the raw batch covariance is singular at the current recipe. See the four fixes in the loss section.
 - **Unproven for this task.** JEPA for text retrieval still has to beat contrastive-only on this harness. E1 vs E2 vs E3 is the test.
-- **Unlabeled corpus.** Which text, and how much. Starting point: Wikipedia train-split articles already sampled for `data/`, same tokenizer, same `article_split` so val/test articles stay out of pretrain.
+- **Unlabeled corpus.** Which text, and how much. Starting point: Wikipedia train-split articles already sampled for `data/`, same tokenizer, same `article_split` so val/test articles stay out of pretrain. Pair-only sources (GooAQ, MS MARCO, …) are not in `train_chunks.jsonl` yet—see [REPORT_PHASE2.md — Corpora for JEPA](REPORT_PHASE2.md#corpora-for-jepa-style-pretrain).
 - **Compute.** Pretrain is an extra pass over unlabeled chunks, then stage 2. Budget it like the rest of Phase 2: same spend per finalist.
 - **Sphere updates.** `SphereBlock` L2-normalizes token states every mix. The predictor and the log-det term have to live with that geometry; I may need to apply anti-collapse on a pre-norm or projected view.
 - **Ternary QAT.** Phase 2 still compresses the float parent. A JEPA-initialized float checkpoint has to remain a valid `--init` for `--stage ternary`.

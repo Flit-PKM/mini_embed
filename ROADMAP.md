@@ -6,7 +6,7 @@ The plan from the finished Phase 1 research to a shipped embedding model.
 
 ```text
 Phase 1      test one building block at a time          (done)
-Phase 1.1    combine the good blocks into 8 models      (in progress)
+Phase 1.1    combine the good blocks into 8 models      (done)
 Shortlist    keep the best 3–4 of those models
 Phase 2      tune each finalist cheaply (incl. JEPA pretrain), then confirm on ~2M pairs
 Lock         pick the finalist with the highest ceiling
@@ -26,7 +26,7 @@ Phases 1 through 2 all use the same test set: the `data/` Wikipedia test queries
 
 ## Phase 1 — single building blocks (done)
 
-Each run changed one part of the default `float` model. Results are in [REPORT.md](REPORT.md).
+Each run changed one part of the default `float` model. Results are in [REPORT_PHASE1.md](REPORT_PHASE1.md).
 
 - `float` scores 0.430. The best single changes are **wide** (0.455), **convstem** (0.450), **pool-attn** (0.449), **swiglu** (0.442), and **relpos** (0.441).
 - **conv** (0.438) and **linear** (0.434) are the promising alternatives to attention. **no-ffn** (0.431) matches `float` at a smaller size.
@@ -35,7 +35,7 @@ Each run changed one part of the default `float` model. Results are in [REPORT.m
 
 ---
 
-## Phase 1.1 — combine the winners (in progress)
+## Phase 1.1 — combine the winners (done)
 
 Eight models share one fixed base: `--conv-stem --rel-pos --pool attn`. They vary three choices, two options each:
 
@@ -45,46 +45,42 @@ Eight models share one fixed base: `--conv-stem --rel-pos --pool attn`. They var
 | Size | default (4 layers × 256), wide (6 layers × 384) |
 | Feed-forward | swiglu, no-ffn |
 
-All eight use the same training recipe as Phase 1. Runs live in `artifacts/phase1_1/`. Details are in [PHASES.md](PHASES.md#phase-11-factorial-decision) and commands in [RUNBOOK.md](RUNBOOK.md).
+All eight use the same training recipe as Phase 1. Runs live in `artifacts/phase1_1/`. Details are in [PHASES.md](PHASES.md#phase-11-factorial-decision) and commands in [RUNBOOK.md](RUNBOOK.md). Results: [REPORT_PHASE1.md](REPORT_PHASE1.md#phase-11--combinations).
+
+- **conv-w-sw** 0.469, **linear-w-sw** 0.464, **conv-w-nf** 0.455, then the two default-size SwiGLU runs at 0.451.
+- Every combination beat `float` (0.430). Wide and SwiGLU helped in every pairing. Conv beat linear in three of four pairings.
+- **BM25** (0.590) is still ahead. `wide` still has the best cross-topic score.
 
 **Done when:** all eight models are trained and evaluated with `./scripts/eval_phase1_1_combos.sh`.
 
 ---
 
-## Shortlist — keep 3–4 finalists
+## Phase 2 finalist — conv-w-sw
 
-Pick the top 3–4 models from the Phase 1.1 results. Use these checks:
+Phase 1.1 results are in [REPORT_PHASE1.md](REPORT_PHASE1.md#phase-11--combinations). **conv-w-sw** leads at 0.469 and encodes in about half the time of **linear-w-sw** (2.80 ms vs 5.15 ms). **conv-w-nf** is 0.014 behind, so it does not get a Phase 2 tuning budget.
 
-1. **Accuracy first.** Start from the highest scores.
-2. **Look for patterns.** If wide, conv, or swiglu wins across most of its pairings, that is stronger evidence than one lucky run.
-3. **Keep some variety.** If the top scores are all wide models, include the best default-size model so the cheaper option gets a fair chance.
-4. **Compare with Phase 1.** A finalist should beat `float` (0.430) and ideally the best single-change models (convstem 0.450, wide 0.455).
-5. **Treat tiny gaps as ties.** Each model was trained once, so differences under about 0.01 may be noise.
-
-Add one control run before choosing: the same fixed base with the default attention mixer and `--swiglu`. The sweep leaves attention out, and `--rel-pos` works differently with conv and linear than it did in Phase 1, so this one extra run shows whether replacing attention actually helps. If the control or the best Phase 1 model beats the combinations, it can take a finalist spot.
+The [linear-w-sw learning-rate check](REPORT_PHASE1.md#learning-rate-check-for-linear-w-sw) is **done**: `1e-4` → 0.440, `6e-4` → 0.458, both below the `3e-4` baseline (0.464) and **conv-w-sw** (0.469). **linear-w-sw** is out; Phase 2 tunes **conv-w-sw** only.
 
 ---
 
-## Phase 2 — tune each finalist
+## Phase 2 — tune conv-w-sw
 
-Freeze each finalist's architecture. Then improve how that specific model is trained and served. Give every finalist the same tuning budget so the comparison stays fair. Keep runs in their own folder, for example `artifacts/phase2/<finalist>/`.
+Freeze **conv-w-sw** architecture. Improve how it is trained and served. Keep runs under `artifacts/phase2/conv-w-sw/` (the LR check artifacts stay in `artifacts/phase2/linear-w-sw-lr/` for the record).
 
 Most of the tuning happens on the cheaper dataset. The JEPA comparison below is part of that screening, on the same harness.
 
 ### 2-jepa. JEPA pretrain comparison (same harness)
 
-On the Phase 1.1 winner and the shortlisted finalists, compare contrastive-only training with a JEPA pretrain stage. Spec, loss, and E1–E6: [JEPA.md](JEPA.md). Proposed `pretrain` reuses `SphereEncoder` as the context encoder (EMA target), then existing `train --init` runs InfoNCE (negative queue optional; `queue_size` defaults to 0). Judge on the same `data/` @128 harness as Phase 1.1: SciFact / NFCorpus nDCG@10, Wikipedia title and rare R@10, composite accuracy, BM25 on the scoreboard. Hyperparameters in the spec are starting points. Carry a winning JEPA recipe into 2b with the rest of the screened settings.
+On **conv-w-sw**, compare contrastive-only training with a JEPA pretrain stage. Spec, loss, and E1–E6: [JEPA.md](JEPA.md). **E2** (pretrain → `train --init`) finished at harness **0.459** vs E1 **0.469** — [REPORT_PHASE2.md](REPORT_PHASE2.md). **E3** (eval `jepa/best` without contrastive FT) is still open; it separates “did pretrain learn retrieval geometry?” from “did FT ruin or finish the job?”. Do not carry this JEPA recipe into 2b unless E3 or a revised E2 beats E1. Judge on the same `data/` @128 harness as Phase 1.1.
 
 ### 2a. Screen training settings on `data/`
 
-Start from the Phase 1 recipe (learning rate `3e-4`, batch 64, 2 epochs, temperature 0.05, AdamW with weight decay 0.01). Each finalist's Phase 1.1 run is its baseline. Change one setting at a time, about three runs per finalist:
+Start from the Phase 1 recipe (learning rate `3e-4`, batch 64, 2 epochs, temperature 0.05, AdamW with weight decay 0.01). The Phase 1.1 **conv-w-sw** run is the baseline. Change one setting at a time, about three runs:
 
 1. **Learning rate.** Try `1e-4` and `6e-4`. This is the setting most likely to differ between models, especially for wide ones.
 2. **Temperature.** Try `0.03` with the better learning rate. Phase 1 already found `0.07` about the same as `0.05` on `float`.
 
-Leave batch size and weight decay alone unless a finalist trains unstably. Skip longer training here, because the larger dataset in the next step already adds more training steps.
-
-After screening, drop any finalist that is clearly behind, by more than about 0.02, and carry the rest forward.
+Leave batch size and weight decay alone unless training is unstable. Skip longer training here, because the larger dataset in the next step already adds more training steps.
 
 ### 2b. Confirm on ~2M pairs
 

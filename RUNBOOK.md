@@ -1,6 +1,6 @@
 # Runbook
 
-[PHASES.md](PHASES.md) · [REPORT.md](REPORT.md) · [SCALE.md](SCALE.md)
+[PHASES.md](PHASES.md) · [REPORT_PHASE1.md](REPORT_PHASE1.md) · [REPORT_PHASE2.md](REPORT_PHASE2.md) · [SCALE.md](SCALE.md)
 
 ## Setup
 
@@ -58,7 +58,7 @@ uv run python -m mini_embed train --stage float --data data --seed 42 --epochs 2
 
 ### Measured grid (historical)
 
-See [REPORT.md](REPORT.md) ranking: `convstem`, `relpos`, `wide`, `hash`, etc.
+See [REPORT_PHASE1.md](REPORT_PHASE1.md) ranking: `convstem`, `relpos`, `wide`, `hash`, etc.
 
 ```bash
 uv run python -m mini_embed train --stage float --conv-stem --out artifacts/convstem --seed 42
@@ -101,7 +101,7 @@ Eight-run factorial under `artifacts/phase1_1/` ([PHASES.md](PHASES.md#phase-11-
 
 `--rel-pos` with conv/linear is supported (sequence-level relative bias; attention path unchanged). Details: [ARCHITECTURES.md](ARCHITECTURES.md) **relpos**.
 
-Design: [PHASES.md](PHASES.md#phase-11-factorial-decision). Rank 1.1: `accuracy_from_eval.py --same-harness-only artifacts/phase1_1/*-eval.json` (separate from [REPORT.md](REPORT.md)).
+Design: [PHASES.md](PHASES.md#phase-11-factorial-decision). Results: [REPORT_PHASE1.md](REPORT_PHASE1.md#phase-11--combinations). Rank 1.1: `accuracy_from_eval.py --same-harness-only artifacts/phase1_1/*-eval.json`.
 
 ```bash
 ./scripts/smoke_phase1_1_combos.sh          # optional preflight
@@ -110,6 +110,41 @@ Design: [PHASES.md](PHASES.md#phase-11-factorial-decision). Rank 1.1: `accuracy_
 
 ./scripts/eval_phase1_1_combos.sh
 uv run python scripts/accuracy_from_eval.py --same-harness-only artifacts/phase1_1/*-eval.json
+```
+
+## Data — train chunks for JEPA
+
+`prepare` now writes `train_chunks.jsonl` (Wikipedia **train**-split windows, same overlap as eval). Existing `data/` dirs:
+
+```bash
+uv run python -m mini_embed backfill-train-chunks --data data
+```
+
+## Train — JEPA pretrain (Phase 2 conv-w-sw)
+
+Defaults target **8GB VRAM** (batch 32). Full spec: [JEPA.md](JEPA.md#implemented-code--defaults).
+
+```bash
+./scripts/train_phase2_jepa.sh        # pretrain then contrastive fine-tune (full E2)
+# pretrain only (E3 checkpoint): PRETRAIN_ONLY=1 ./scripts/train_phase2_jepa.sh
+./scripts/train_phase2_jepa_ft.sh   # fine-tune only, if pretrain already done
+
+# E3 pretrain-only harness eval (no jepa-ft): REPORT_PHASE2.md § Why E3 exists
+./scripts/eval_phase2_jepa_e3.sh
+
+uv run python -m mini_embed smoke-pretrain --data data \
+  --conv-stem --rel-pos --pool attn --mixer conv --swiglu --dim 48 --n-layers 2 --steps 2
+```
+
+Smoke needs `train_chunks.jsonl`; use a toy dir or backfill first.
+
+## Train — linear-w-sw learning-rate check (done)
+
+Same architecture as `linear-w-sw`. Tried `1e-4` and `6e-4` vs the Phase 1.1 `3e-4` baseline. Neither beat baseline or **conv-w-sw**; linear dropped from Phase 2. Results: [REPORT_PHASE1.md](REPORT_PHASE1.md#learning-rate-check-for-linear-w-sw).
+
+```bash
+./scripts/train_linear_w_sw_lr_check.sh
+./scripts/eval_linear_w_sw_lr_check.sh
 ```
 
 ## Train — Scale ([SCALE.md](SCALE.md))

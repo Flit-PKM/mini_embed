@@ -1,10 +1,10 @@
 # Scale retrain (`data/prod-len256`)
 
-Retrain the **Phase 2 ship stack** on a larger deploy snapshot. **Not** used to pick architecture — that happens on `data/` ([PHASES.md](PHASES.md), [REPORT.md](REPORT.md)).
+Retrain the **Phase 2 ship stack** on a larger deploy snapshot. **Not** used to pick architecture — that happens on `data/` ([PHASES.md](PHASES.md), [REPORT_PHASE1.md](REPORT_PHASE1.md)).
 
-Architecture is chosen on **`data/`** @128 ([REPORT.md](REPORT.md) Phase 1; combinations in Phase 1.1 under `artifacts/phase1_1/` per [PHASES.md](PHASES.md)). This file is only for **retraining the Phase 2 lock** on a bigger snapshot — scores here are **not** comparable to Phase 1 without matching `max_len` and corpus.
+Architecture is chosen on **`data/`** @128 ([REPORT_PHASE1.md](REPORT_PHASE1.md) Phase 1; combinations in Phase 1.1 under `artifacts/phase1_1/` per [PHASES.md](PHASES.md)). This file is only for **retraining the Phase 2 lock** on a bigger snapshot — scores here are **not** comparable to Phase 1 without matching `max_len` and corpus.
 
-Existing `artifacts/prod-*` runs are an **exploratory** pre-lock pass (`conv-stem` + `rel-pos` placeholders). Useful for CPU latency and index size; **do not** rank them against [REPORT.md](REPORT.md) Phase 1 rows. After 1.1, retrain scale with the **winner’s CLI flags**, not these placeholders alone.
+Existing `artifacts/prod-*` runs are an **exploratory** pre-lock pass (`conv-stem` + `rel-pos` placeholders). Useful for CPU latency and index size; **do not** rank them against [REPORT_PHASE1.md](REPORT_PHASE1.md) Phase 1 rows. After 1.1, retrain scale with the **winner’s CLI flags**, not these placeholders alone.
 
 ## Pipeline
 

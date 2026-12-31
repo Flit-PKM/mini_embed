@@ -1,16 +1,17 @@
-# Report — Phase 1
+# Report — Phase 1 and Phase 1.1
 
-Single-flag architecture grid on the selection harness. Phase map: [PHASES.md](PHASES.md). Pipeline glossary: [ARCHITECTURES.md](ARCHITECTURES.md).
+Phase 1 is the single-flag architecture grid. Phase 1.1 stacks the Phase 1 winners and sweeps three choices. Both use the same selection harness. Phase map: [PHASES.md](PHASES.md). Pipeline glossary: [ARCHITECTURES.md](ARCHITECTURES.md).
 
-**Harness:** `data/`, 100k Wikipedia sample, 924,604 pairs, **`max_len` 128**, seed 42. Grid: **2 epochs**, **AdamW** `wd=0.01`, val checkpoint **0.4× title + 0.6× rare**. Scores from `artifacts/<name>-eval.json` (CPU encode). Single seed—not a significance study.
+**Harness:** `data/`, 100k Wikipedia sample, 924,604 pairs, **`max_len` 128**, seed 42. Grid: **2 epochs**, **AdamW** `wd=0.01`, val checkpoint **0.4× title + 0.6× rare**. Scores from `artifacts/<name>-eval.json` and `artifacts/phase1_1/<id>-eval.json` (CPU encode). Single seed—not a significance study.
 
 **Accuracy** ranks models: `(2×SciFact + 2×NFCorpus + title R@10 + rare R@10) / 6` ([`metrics.py`](src/mini_embed/metrics.py)). Encode ms and ship bytes are **not** in the rank.
 
 ```bash
 uv run python scripts/accuracy_from_eval.py --same-harness-only artifacts/*-eval.json
+uv run python scripts/accuracy_from_eval.py --same-harness-only artifacts/phase1_1/*-eval.json
 ```
 
-Ignore `smoke-*`, `dryrun-*`, `prod-*`, `phase1_1/`, and stray `rope --rope` when ranking this grid.
+Ignore `smoke-*`, `dryrun-*`, `prod-*`, and stray `rope --rope` when ranking the Phase 1 grid. Rank Phase 1.1 from `artifacts/phase1_1/` only.
 
 **Default encoder (`float`):** attention mixer, learned positions, mean pool, GELU FFN, sphere blocks, shared tower, 4 layers × 256-dim (~21.2M ship). Accuracy **0.430**, cross-topic **0.239**. In each pipeline section below, **`float` is listed first**; every other row is the same config with **one knob changed**—judge options against that default unless noted.
 
@@ -206,11 +207,80 @@ Gaps under ~0.01 may be noise ([bottlenecks](#bottlenecks)).
 
 ---
 
-## Conclusion
+## Phase 1 conclusion
 
 **Leaders (~21M ship):** **convstem** 0.450, **pool-attn** 0.449, **relpos** 0.441; **wide** 0.455 if size is acceptable. **Mixer/FFN singles:** conv 0.438, linear 0.434, swiglu 0.442, no-ffn 0.431. **Reject:** rope, pool-cls, pool-first-last, float-queue. **BM25** 0.590 still beats every dense row on this composite.
 
-Follow-on work (combinations, ship lock, scale) is tracked in [PHASES.md](PHASES.md)—not in this report.
+Those winners became the Phase 1.1 stack below.
+
+---
+
+## Phase 1.1 — combinations
+
+Same harness and recipe as Phase 1. Every run uses `--conv-stem --rel-pos --pool attn`. The three choices are mixer (`conv` or `linear`), size (`d` = 4×256, `w` = 6×384), and feed-forward (`sw` = SwiGLU, `nf` = no FFN). Definitions: [`scripts/phase1_1_combo_entries.sh`](scripts/phase1_1_combo_entries.sh). Scores: `artifacts/phase1_1/<id>-eval.json`.
+
+**Default:** **`float`** (0.430). Judge each combination against that row.
+
+| rank | model | accuracy | cross-topic | title R@10 | rare R@10 | SciFact | NFCorpus | encode p50 ms | ship |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| — | **float** (default) | 0.430 | 0.239 | 0.935 | 0.691 | 0.313 | 0.165 | 1.70 | 21.2M |
+| 1 | conv-w-sw | 0.469 | 0.253 | 0.977 | 0.826 | 0.337 | 0.169 | 2.80 | 35.7M |
+| 2 | linear-w-sw | 0.464 | 0.247 | 0.976 | 0.823 | 0.324 | 0.169 | 5.15 | 46.3M |
+| 3 | conv-w-nf | 0.455 | 0.243 | 0.969 | 0.789 | 0.325 | 0.161 | 1.66 | 16.9M |
+| 4 | linear-d-sw | 0.451 | 0.233 | 0.971 | 0.805 | 0.299 | 0.166 | 2.06 | 21.5M |
+| 5 | conv-d-sw | 0.451 | 0.232 | 0.972 | 0.806 | 0.305 | 0.160 | 1.78 | 18.4M |
+| 6 | linear-w-nf | 0.449 | 0.228 | 0.972 | 0.810 | 0.293 | 0.162 | 2.25 | 27.5M |
+| 7 | linear-d-nf | 0.443 | 0.225 | 0.969 | 0.791 | 0.301 | 0.150 | 1.44 | 13.1M |
+| 8 | conv-d-nf | 0.440 | 0.227 | 0.968 | 0.763 | 0.299 | 0.155 | 1.17 | 10.0M |
+| — | BM25 | 0.590 | 0.397 | 0.993 | 0.961 | 0.522 | 0.271 | — | — |
+
+All eight combinations beat **`float`**. The two wide SwiGLU models beat **`wide`** on accuracy. **`conv-w-nf`** matches **`wide`** accuracy at about one third of the ship size and faster encode. **BM25** is still ahead of every neural row.
+
+### What the three choices did
+
+**Size.** Wide beat the matching default-size run in all four pairings: +0.018 conv/swiglu, +0.013 linear/swiglu, +0.015 conv/no-ffn, +0.006 linear/no-ffn.
+
+**Feed-forward.** SwiGLU beat no-ffn in all four pairings: +0.014 conv/wide, +0.015 linear/wide, +0.011 conv/default, +0.008 linear/default. No-ffn is smaller and faster, and `conv-w-nf` is the exception that still ties Phase 1 `wide`.
+
+**Mixer.** Conv beat linear in three of four pairings. The default-size SwiGLU pair is a tie at 0.451. Linear is slower to encode, especially `linear-w-sw` at 5.15 ms.
+
+**Stack vs singles.** The fixed base plus SwiGLU raised Wikipedia title and rare recall well above the Phase 1 singles. Cross-topic did not follow: `wide` still has the best cross-topic score (0.262) and the best SciFact score (0.347). `conv-w-sw` wins the composite because title and rare rose more than SciFact and NFCorpus fell.
+
+### Phase 1.1 conclusion
+
+**Accuracy leader:** **conv-w-sw** 0.469. **Close second:** **linear-w-sw** 0.464, with slower encode and a larger ship. **Best size trade:** **conv-w-nf** 0.455 at 16.9M. **Default-size ties:** **linear-d-sw** and **conv-d-sw** at 0.451, just above **convstem**.
+
+Gaps under about 0.01 are tentative. **conv-w-sw** leads on accuracy and encodes in about half the time of **linear-w-sw** (2.80 ms vs 5.15 ms). **conv-w-nf** stays out of Phase 2: it is 0.014 behind and is a size trade, not a close accuracy race.
+
+**Phase 2 lock:** **conv-w-sw** only. The [learning-rate check](#learning-rate-check-for-linear-w-sw) did not lift **linear-w-sw** above the `3e-4` baseline, and neither LR beat **conv-w-sw** (0.469). The linear mixer is dropped from Phase 2.
+
+### Learning-rate check for linear-w-sw
+
+**Status: done.** Same architecture and recipe as the Phase 1.1 run. Only the learning rate changes. Eval JSON: `artifacts/phase2/linear-w-sw-lr/lr-{1e-4,6e-4}-eval.json` (CPU encode, same harness as Phase 1.1).
+
+| run | learning rate | output |
+| --- | ---: | --- |
+| baseline | `3e-4` | `artifacts/phase1_1/linear-w-sw/` |
+| check | `1e-4` | `artifacts/phase2/linear-w-sw-lr/lr-1e-4/` |
+| check | `6e-4` | `artifacts/phase2/linear-w-sw-lr/lr-6e-4/` |
+
+```bash
+./scripts/train_linear_w_sw_lr_check.sh
+./scripts/eval_linear_w_sw_lr_check.sh
+```
+
+**Advance rule:** **linear-w-sw** joins Phase 2 only if its best checked accuracy beats **conv-w-sw** (0.469) by at least **0.01**. A smaller gain, or a gain that still trails `conv-w-sw`, is not enough.
+
+**Training notes:** `1e-4` finished 2 epochs cleanly. `6e-4` hit non-finite batch loss around step 12 850 and diverged (~step 13 200 onward); harness eval uses **`best`** saved at step 13 000, not `last`.
+
+| model | learning rate | accuracy | cross | rare | sci | nfc | enc ms | notes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| conv-w-sw | `3e-4` | 0.469 | 0.253 | 0.826 | 0.337 | 0.169 | 2.80 | **Phase 2 finalist** |
+| linear-w-sw | `3e-4` | 0.464 | 0.247 | 0.823 | 0.324 | 0.169 | 5.15 | baseline |
+| linear-w-sw | `1e-4` | 0.440 | 0.224 | 0.777 | 0.303 | 0.146 | 3.81 | −0.024 vs baseline |
+| linear-w-sw | `6e-4` | 0.458 | 0.239 | 0.821 | 0.321 | 0.158 | 3.89 | −0.006 vs baseline; unstable train |
+
+**Outcome:** Neither check beat the `3e-4` **linear-w-sw** baseline (0.464), and both trail **conv-w-sw** (0.469). **linear-w-sw** does not join Phase 2.
 
 ---
 
@@ -230,6 +300,8 @@ Follow-on work (combinations, ship lock, scale) is tracked in [PHASES.md](PHASES
 
 ## Sources
 
-- Grid evals: `artifacts/<name>-eval.json` per [`scripts/phase1_grid_entries.sh`](scripts/phase1_grid_entries.sh)
-- Rank: `uv run python scripts/accuracy_from_eval.py --same-harness-only artifacts/*-eval.json`
+- Phase 1 grid evals: `artifacts/<name>-eval.json` per [`scripts/phase1_grid_entries.sh`](scripts/phase1_grid_entries.sh)
+- Phase 1.1 evals: `artifacts/phase1_1/<id>-eval.json` per [`scripts/phase1_1_combo_entries.sh`](scripts/phase1_1_combo_entries.sh)
+- Linear-w-sw LR check: `artifacts/phase2/linear-w-sw-lr/lr-*-eval.json` per [`scripts/eval_linear_w_sw_lr_check.sh`](scripts/eval_linear_w_sw_lr_check.sh)
+- Rank: `uv run python scripts/accuracy_from_eval.py --same-harness-only artifacts/*-eval.json` and the same command on `artifacts/phase1_1/*-eval.json`
 - BM25 BEIR cache: `data/bm25_beir_scifact.json`, `data/bm25_beir_nfcorpus.json`
