@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader, Dataset
 from mini_embed.checkpoint import load_model, save_checkpoint
 from mini_embed.config import MAX_LEN, ModelConfig, repo_root
 from mini_embed.data import file_sha256, read_jsonl
-from mini_embed.log import ensure_logging, get_logger
+from mini_embed.log import ensure_logging, get_logger, log_progress
 from mini_embed.model import DualEncoder, SphereEncoder, build_model, count_params, l2norm
 from mini_embed.tokenizer import ByteBPE, pad_batch
 
@@ -21,6 +21,10 @@ log = get_logger("train")
 # Ship recipe (Phase 1.1+): weight rare higher than title on val Wikipedia queries.
 VAL_CHECKPOINT_TITLE_WEIGHT = 0.4
 VAL_CHECKPOINT_RARE_WEIGHT = 0.6
+VAL_BEIR_BLEND_DEFAULT = 0.0
+VAL_BEIR_DATASETS = ("scifact", "nfcorpus")
+VAL_BEIR_MAX_QUERIES = 32
+VAL_BEIR_SEED = 4242
 
 
 def val_checkpoint_score(title_recall: float, rare_recall: float) -> float:
@@ -29,11 +33,103 @@ def val_checkpoint_score(title_recall: float, rare_recall: float) -> float:
     )
 
 
+def blended_val_score(
+    wiki_score: float, beir_ndcg: float | None, beir_blend: float
+) -> float:
+    if beir_blend <= 0.0 or beir_ndcg is None:
+        return wiki_score
+    return (1.0 - beir_blend) * wiki_score + beir_blend * beir_ndcg
+
+
+def filter_pairs_by_source(rows: list[dict], patterns: str | None) -> list[dict]:
+    if not patterns or not patterns.strip():
+        return rows
+    tokens = [p.strip() for p in patterns.split(",") if p.strip()]
+
+    def matches(source: str) -> bool:
+        for pat in tokens:
+            if pat.endswith("*"):
+                if source.startswith(pat[:-1]):
+                    return True
+            elif source == pat or source.startswith(f"{pat}-"):
+                return True
+        return False
+
+    return [r for r in rows if matches(str(r.get("source") or ""))]
+
+
+def set_frozen_layers(model: SphereEncoder, freeze_layers: int) -> None:
+    if freeze_layers <= 0:
+        return
+    frozen = 0
+    if hasattr(model, "stem"):
+        for p in model.stem.parameters():
+            p.requires_grad = False
+        frozen += 1
+    for i, block in enumerate(model.blocks):
+        if i < freeze_layers:
+            for p in block.parameters():
+                p.requires_grad = False
+            frozen += 1
+    log.info("freeze_layers=%s (stem counts as one when present)", freeze_layers)
+
+
+def apply_freeze_schedule(
+    model: SphereEncoder, freeze_layers: int, step: int, freeze_until_step: int | None
+) -> None:
+    if freeze_layers <= 0:
+        return
+    if freeze_until_step is not None and step >= freeze_until_step:
+        for p in model.parameters():
+            p.requires_grad = True
+        return
+    set_frozen_layers(model, freeze_layers)
+
+
+def beir_val_ndcg_mean(
+    model: SphereEncoder,
+    tokenizer: ByteBPE,
+    data_dir: Path,
+    device: str,
+    *,
+    max_queries: int = VAL_BEIR_MAX_QUERIES,
+    seed: int = VAL_BEIR_SEED,
+) -> float:
+    from mini_embed.eval import eval_beir
+    from mini_embed.infer import Embedder
+
+    # BEIR index build is large; keep checkpoint blend off GPU during train (8GB VRAM).
+    beir_device = "cpu" if device == "cuda" else device
+    was_cuda = device == "cuda" and next(model.parameters()).is_cuda
+    if was_cuda and beir_device == "cpu":
+        model.to("cpu")
+    try:
+        embedder = Embedder(model, tokenizer, {"model_id": "val-select"}, device=beir_device)
+        scores: list[float] = []
+        for name in VAL_BEIR_DATASETS:
+            result, _ = eval_beir(
+                embedder,
+                name,
+                data_dir=data_dir,
+                k=10,
+                max_queries=max_queries,
+                max_queries_seed=seed,
+            )
+            scores.append(float(result["ndcg@10"]))
+        return sum(scores) / max(len(scores), 1)
+    finally:
+        if was_cuda:
+            model.to(device)
+            if device == "cuda":
+                torch.cuda.empty_cache()
+
+
 class PairDataset(Dataset):
     def __init__(self, rows: list[dict], tokenizer: ByteBPE, max_len: int):
         key_ids: dict[str, int] = {}
         self.pairs = []
-        for row in rows:
+        n_rows = len(rows)
+        for i, row in enumerate(rows, start=1):
             positive = row["positive"]
             if positive not in key_ids:
                 key_ids[positive] = len(key_ids)
@@ -44,6 +140,7 @@ class PairDataset(Dataset):
                     key_ids[positive],
                 )
             )
+            log_progress(log, i, n_rows, 50000, "pretokenize pairs")
 
     def __len__(self) -> int:
         return len(self.pairs)
@@ -84,6 +181,80 @@ def info_nce(
         )
     labels = torch.arange(q.size(0), device=q.device)
     return torch.nn.functional.cross_entropy(logits, labels)
+
+
+def _nce_logits_masked(
+    q: torch.Tensor,
+    d: torch.Tensor,
+    temperature: float,
+    pos_keys: torch.Tensor,
+    q_offset: int,
+) -> torch.Tensor:
+    logits = q @ d.T / temperature
+    if pos_keys is not None:
+        batch = q.size(0)
+        global_b = d.size(0)
+        gi = torch.arange(q_offset, q_offset + batch, device=q.device)
+        gj = torch.arange(global_b, device=q.device)
+        same = pos_keys[gi[:, None]] == pos_keys[gj[None, :]]
+        diag = gi[:, None] == gj[None, :]
+        logits = logits.masked_fill(same & ~diag, torch.finfo(logits.dtype).min)
+    return logits
+
+
+def gradcache_nce_step(
+    model: SphereEncoder | DualEncoder,
+    micro_batches: list[tuple[torch.Tensor, ...]],
+    temperature: float,
+    pos_keys: torch.Tensor,
+    nce_fn,
+    cfg: ModelConfig,
+) -> torch.Tensor:
+    """InfoNCE over a global batch split into micro-batches (GradCache)."""
+    if cfg.sparse:
+        raise NotImplementedError("GradCache with --sparse is not supported yet")
+    if len(micro_batches) == 1:
+        q_ids, q_mask, d_ids, d_mask, _pk = micro_batches[0]
+        q = model(q_ids, q_mask, role="query")
+        d = model(d_ids, d_mask, role="doc")
+        return nce_fn(q, d, temperature, None, pos_keys)
+
+    with torch.no_grad():
+        d_parts = []
+        for _q_ids, _q_mask, d_ids, d_mask, _ in micro_batches:
+            d_parts.append(model(d_ids, d_mask, role="doc"))
+        d_full = torch.cat(d_parts, dim=0)
+        q_parts = []
+        for q_ids, q_mask, _d_ids, _d_mask, _ in micro_batches:
+            q_parts.append(model(q_ids, q_mask, role="query"))
+        q_full = torch.cat(q_parts, dim=0)
+
+    loss_q = torch.zeros((), device=d_full.device)
+    loss_d = torch.zeros((), device=d_full.device)
+    offset = 0
+    for q_ids, q_mask, _d_ids, _d_mask, _ in micro_batches:
+        b = q_ids.size(0)
+        q = model(q_ids, q_mask, role="query")
+        logits = _nce_logits_masked(q, d_full.detach(), temperature, pos_keys, offset)
+        labels = torch.arange(offset, offset + b, device=q.device)
+        loss_q = loss_q + torch.nn.functional.cross_entropy(logits, labels)
+        offset += b
+    offset = 0
+    for _q_ids, _q_mask, d_ids, d_mask, _ in micro_batches:
+        b = d_ids.size(0)
+        d = model(d_ids, d_mask, role="doc")
+        logits = (q_full.detach() @ d.T / temperature)[offset : offset + b]
+        if pos_keys is not None:
+            sub = pos_keys[offset : offset + b]
+            same = sub[:, None] == sub[None, :]
+            eye = torch.eye(b, dtype=torch.bool, device=d.device)
+            logits = logits.masked_fill(same & ~eye, torch.finfo(logits.dtype).min)
+        loss_d = loss_d + torch.nn.functional.cross_entropy(
+            logits, torch.arange(b, device=d.device)
+        )
+        offset += b
+    n_micro = len(micro_batches)
+    return (loss_q + loss_d) / (2 * n_micro)
 
 
 def matryoshka_nce(
@@ -172,6 +343,7 @@ def smoke_train(
     steps: int = 2,
     seed: int = 0,
     queue_size: int = 0,
+    batch_size: int | None = None,
 ) -> None:
     """Few forward/backward/optimizer steps; catches device/arch bugs before long runs."""
     ensure_logging()
@@ -190,8 +362,8 @@ def smoke_train(
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
     queue = NegQueue(queue_size, cfg.dim, device)
     sparse_queue = NegQueue(queue_size, cfg.vocab_size, device) if cfg.sparse else None
-    bsz = 4
-    seq = min(cfg.max_len, 48)
+    bsz = 4 if batch_size is None else max(int(batch_size), 1)
+    seq = cfg.max_len
     nce = matryoshka_nce if cfg.matryoshka else info_nce
     vocab_hi = max(tokenizer.vocab_size - 1, 2)
     log.info(
@@ -277,6 +449,34 @@ def seed_everything(seed: int) -> torch.Generator:
     return generator
 
 
+def _rng_state() -> dict:
+    state = {"python": random.getstate(), "torch": torch.get_rng_state()}
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng(state: dict) -> None:
+    random.setstate(state["python"])
+    torch.set_rng_state(state["torch"])
+    if state.get("cuda") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def _queue_state(queue: NegQueue | None) -> dict | None:
+    if queue is None:
+        return None
+    return {"buf": queue.buf.detach().cpu(), "ptr": queue.ptr, "filled": queue.filled}
+
+
+def _load_queue(queue: NegQueue | None, state: dict | None) -> None:
+    if queue is None or not state:
+        return
+    queue.buf.copy_(state["buf"].to(device=queue.buf.device, dtype=queue.buf.dtype))
+    queue.ptr = int(state["ptr"])
+    queue.filled = int(state["filled"])
+
+
 def _data_manifest(data_dir: Path) -> dict:
     manifest = data_dir / "manifest.json"
     if not manifest.exists():
@@ -349,13 +549,55 @@ def train(
     queue_size: int = 0,
     val_queries: int = 512,
     extra_pairs: Path | None = None,
+    train_sources: str | None = None,
+    global_batch_size: int | None = None,
+    cache_chunk_size: int | None = None,
+    freeze_layers: int = 0,
+    freeze_until_step: int | None = None,
+    val_beir_blend: float = VAL_BEIR_BLEND_DEFAULT,
+    val_beir_max_queries: int = VAL_BEIR_MAX_QUERIES,
+    save_step_checkpoints: bool = False,
+    resume: bool = False,
 ) -> Path:
     ensure_logging()
     generator = seed_everything(seed)
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = ByteBPE.load(data_dir / "tokenizer.json")
-    train_rows = read_jsonl(data_dir / "pairs_train.jsonl")
+    log.info(
+        "train flags data=%s out=%s stage=%s init=%s resume=%s epochs=%s batch=%s "
+        "lr=%s max_steps=%s seed=%s eval_every=%s optimizer=%s weight_decay=%s "
+        "temperature=%s queue=%s val_queries=%s train_sources=%s global_batch=%s "
+        "cache_chunk=%s freeze_layers=%s freeze_until=%s val_beir_blend=%s "
+        "save_step_checkpoints=%s",
+        data_dir,
+        out_dir,
+        stage,
+        init,
+        resume,
+        epochs,
+        batch_size,
+        lr,
+        max_steps,
+        seed,
+        eval_every,
+        optimizer,
+        weight_decay,
+        temperature,
+        queue_size,
+        val_queries,
+        train_sources,
+        global_batch_size,
+        cache_chunk_size,
+        freeze_layers,
+        freeze_until_step,
+        val_beir_blend,
+        save_step_checkpoints,
+    )
+    train_rows = filter_pairs_by_source(
+        read_jsonl(data_dir / "pairs_train.jsonl"), train_sources
+    )
     val_rows = read_jsonl(data_dir / "pairs_val.jsonl")
+    log.info("loaded pairs train=%s val=%s tokenizer=%s", len(train_rows), len(val_rows), data_dir)
     if extra_pairs is not None:
         extra_rows = read_jsonl(extra_pairs)
         train_rows.extend(extra_rows)
@@ -364,7 +606,21 @@ def train(
         raise RuntimeError(f"no training pairs in {data_dir}")
 
     data_max_len = _data_max_len(data_dir)
-    if init is not None:
+    last_path = out_dir / "last"
+    state_path = out_dir / "train_state.pt"
+    if resume and init is not None:
+        raise ValueError("pass --resume or --init, not both")
+    if resume:
+        if not state_path.is_file() or not (last_path / "weights.pt").is_file():
+            raise FileNotFoundError(
+                f"resume needs {state_path} and {last_path}/weights.pt "
+                "(runs started before resume support cannot restore optimizer state)"
+            )
+        log.info("resuming from %s", last_path)
+        model, tokenizer, _ = load_model(last_path, device="cpu", packed=False)
+        _assert_init_compatible(model.cfg, cfg, data_dir)
+        cfg = model.cfg
+    elif init is not None:
         log.info("loading init checkpoint %s", init)
         model, tokenizer, _ = load_model(init, device="cpu", packed=False)
         _assert_init_compatible(model.cfg, cfg, data_dir)
@@ -384,26 +640,44 @@ def train(
         raise ValueError("stage must be 'float' or 'ternary'")
 
     model.to(device)
+    micro_bsz = cache_chunk_size or batch_size
+    global_bsz = global_batch_size or batch_size
+    if global_bsz < micro_bsz or global_bsz % micro_bsz != 0:
+        raise ValueError("global_batch_size must be a multiple of cache_chunk_size/batch-size")
+    gradcache = global_bsz > micro_bsz
+    if gradcache:
+        log.info("gradcache global_batch=%s micro_batch=%s", global_bsz, micro_bsz)
+    if freeze_layers > 0:
+        apply_freeze_schedule(model, freeze_layers, 0, freeze_until_step)
     if optimizer == "adamw":
         opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     elif optimizer == "adam":
         opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     else:
         raise ValueError("optimizer must be 'adam' or 'adamw'")
-    log.info("pretokenizing train pairs n=%s", len(train_rows))
+    log.info("pretokenizing train pairs n=%s max_len=%s", len(train_rows), cfg.max_len)
     train_loader = DataLoader(
         PairDataset(train_rows, tokenizer, cfg.max_len),
-        batch_size=batch_size,
+        batch_size=micro_bsz,
         shuffle=True,
         collate_fn=lambda b: collate(b, cfg.max_len),
-        drop_last=len(train_rows) >= batch_size,
+        drop_last=len(train_rows) >= global_bsz,
         generator=generator,
         pin_memory=device == "cuda",
     )
+    log.info("pretokenize done pairs=%s", len(train_loader.dataset))
+    log.info("loading val cache data=%s max_queries=%s", data_dir, val_queries)
     val_cache = _load_val_cache(
         data_dir, tokenizer, val_rows, cfg.max_len, max_queries=val_queries, seed=seed
     )
-    steps_per_epoch = max(len(train_loader), 1)
+    log.info(
+        "val cache kind=%s queries=%s chunks=%s",
+        val_cache.get("kind"),
+        len(val_cache.get("query_ids") or []),
+        len(val_cache.get("chunk_ids") or val_cache.get("doc_ids") or []),
+    )
+    micro_per_step = max(global_bsz // micro_bsz, 1)
+    steps_per_epoch = max(len(train_loader) // micro_per_step, 1)
     if max_steps is None and stage == "ternary":
         max_steps = max(steps_per_epoch // 4, 1)
         log.info("ternary default max_steps=%s", max_steps)
@@ -441,17 +715,28 @@ def train(
         queue_size=queue_size,
         val_queries=val_queries,
         extra_pairs=str(extra_pairs) if extra_pairs else None,
+        train_sources=train_sources,
+        global_batch_size=global_bsz,
+        cache_chunk_size=micro_bsz,
+        freeze_layers=freeze_layers,
+        freeze_until_step=freeze_until_step,
+        val_beir_blend=val_beir_blend,
     )
     manifest["params"] = count_params(model)
     (out_dir / "run.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    log.info("wrote run manifest %s", out_dir / "run.json")
     metrics_path = out_dir / "metrics.jsonl"
-    metrics_path.write_text("", encoding="utf-8")
+    if not resume:
+        metrics_path.write_text("", encoding="utf-8")
+    elif not metrics_path.exists():
+        metrics_path.write_text("", encoding="utf-8")
 
     scaler = torch.amp.GradScaler("cuda", enabled=device == "cuda")
     best_recall = -1.0
     best_rare_recall = -1.0
     best_val_score = -1.0
     best_path = out_dir / "best"
+    recent_step_ckpts: list[Path] = []
     step = 0
     model.train()
     log.info(
@@ -476,36 +761,132 @@ def train(
     )
 
     nce = matryoshka_nce if cfg.matryoshka else info_nce
-    while step < total_steps:
-        for batch in train_loader:
+    pending_micro: list[tuple[torch.Tensor, ...]] = []
+
+    def persist_resume() -> None:
+        save_checkpoint(
+            last_path,
+            model,
+            tokenizer,
+            extra={
+                "stage": stage,
+                "val_recall@10": best_recall,
+                "rare_recall@10": best_rare_recall,
+                "val_checkpoint_score": best_val_score,
+                "step": step,
+                "seed": seed,
+            },
+        )
+        torch.save(
+            {
+                "step": step,
+                "total_steps": total_steps,
+                "best_recall": best_recall,
+                "best_rare_recall": best_rare_recall,
+                "best_val_score": best_val_score,
+                "optimizer": opt.state_dict(),
+                "scaler": scaler.state_dict(),
+                "rng": _rng_state(),
+                "queue": _queue_state(queue),
+                "sparse_queue": _queue_state(sparse_queue),
+                "pending_micro": [
+                    tuple(t.detach().cpu() for t in micro) for micro in pending_micro
+                ],
+            },
+            state_path,
+        )
+        log.info("saved resume state step=%s path=%s", step, state_path)
+
+    loader_iter = None
+
+    def next_micro():
+        nonlocal loader_iter
+        while True:
+            if loader_iter is None:
+                loader_iter = iter(train_loader)
+            try:
+                return next(loader_iter)
+            except StopIteration:
+                loader_iter = None
+
+    if resume:
+        blob = torch.load(state_path, map_location="cpu", weights_only=False)
+        if int(blob["total_steps"]) != total_steps:
+            raise ValueError(
+                f"resume total_steps={blob['total_steps']} != current {total_steps}; "
+                "pass the same --epochs/--max-steps/--batch-size as the original run"
+            )
+        step = int(blob["step"])
+        best_recall = float(blob["best_recall"])
+        best_rare_recall = float(blob["best_rare_recall"])
+        best_val_score = float(blob["best_val_score"])
+        opt.load_state_dict(blob["optimizer"])
+        scaler.load_state_dict(blob["scaler"])
+        _load_queue(queue, blob.get("queue"))
+        _load_queue(sparse_queue, blob.get("sparse_queue"))
+        pending_micro = [
+            tuple(t.to(device) for t in micro) for micro in blob.get("pending_micro") or []
+        ]
+        skip = step * micro_per_step + len(pending_micro)
+        log.info("resume from step=%s skip_micro=%s", step, skip)
+        for i in range(skip):
+            next_micro()
+            log_progress(log, i + 1, skip, 10000, "resume skip micro-batches")
+        _restore_rng(blob["rng"])
+        if step >= total_steps:
+            log.info("resume step=%s already reached total_steps=%s", step, total_steps)
+            return best_path if best_path.exists() else last_path
+
+    try:
+        while step < total_steps:
             if step >= total_steps:
                 break
+            batch = next_micro()
+            if freeze_layers > 0 and freeze_until_step is not None:
+                apply_freeze_schedule(model, freeze_layers, step, freeze_until_step)
             for group in opt.param_groups:
                 group["lr"] = lr_at(step)
-            q_ids, q_mask, d_ids, d_mask, pos_keys = [
+            dev_batch = tuple(
                 t.to(device, non_blocking=device == "cuda") for t in batch
-            ]
-            opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=device == "cuda"):
-                queued = queue.get()
-                if cfg.sparse:
-                    q, q_sparse = model.encode_sparse(q_ids, q_mask, role="query")
-                    d, d_sparse = model.encode_sparse(d_ids, d_mask, role="doc")
-                    queued_sparse = None if sparse_queue is None else sparse_queue.get()
-                    loss = nce(q, d, temperature, queued, pos_keys) + info_nce(
-                        q_sparse, d_sparse, temperature, queued_sparse, pos_keys
+            )
+            if gradcache:
+                pending_micro.append(dev_batch)
+                per_step = global_bsz // micro_bsz
+                if len(pending_micro) < per_step:
+                    continue
+                micro_list = pending_micro[:per_step]
+                pending_micro = pending_micro[per_step:]
+                pos_keys = torch.cat([m[4] for m in micro_list], dim=0)
+                opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", enabled=device == "cuda"):
+                    loss = gradcache_nce_step(
+                        model, micro_list, temperature, pos_keys, nce, cfg
                     )
-                else:
-                    q = model(q_ids, q_mask, role="query")
-                    d = model(d_ids, d_mask, role="doc")
-                    loss = nce(q, d, temperature, queued, pos_keys)
+                d = None
+            else:
+                q_ids, q_mask, d_ids, d_mask, pos_keys = dev_batch
+                opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", enabled=device == "cuda"):
+                    queued = queue.get()
+                    if cfg.sparse:
+                        q, q_sparse = model.encode_sparse(q_ids, q_mask, role="query")
+                        d, d_sparse = model.encode_sparse(d_ids, d_mask, role="doc")
+                        queued_sparse = None if sparse_queue is None else sparse_queue.get()
+                        loss = nce(q, d, temperature, queued, pos_keys) + info_nce(
+                            q_sparse, d_sparse, temperature, queued_sparse, pos_keys
+                        )
+                    else:
+                        q = model(q_ids, q_mask, role="query")
+                        d = model(d_ids, d_mask, role="doc")
+                        loss = nce(q, d, temperature, queued, pos_keys)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt)
             scaler.update()
-            queue.enqueue(d)
-            if sparse_queue is not None:
+            if not gradcache and not cfg.sparse and queue_size > 0:
+                queue.enqueue(d)
+            if sparse_queue is not None and not gradcache:
                 sparse_queue.enqueue(d_sparse)
             mem_gb = None
             if step % 50 == 0:
@@ -524,7 +905,10 @@ def train(
                     },
                 )
             step += 1
+            if step % 50 == 0:
+                persist_resume()
             if step % eval_every == 0 or step == total_steps:
+                log.info("validation start step=%s", step)
                 recall, rare = validation_recall(
                     model,
                     tokenizer,
@@ -535,11 +919,24 @@ def train(
                     cache=val_cache,
                     max_queries=val_queries,
                 )
-                val_score = val_checkpoint_score(recall, rare)
+                wiki_score = val_checkpoint_score(recall, rare)
+                beir_ndcg = None
+                if val_beir_blend > 0:
+                    beir_ndcg = beir_val_ndcg_mean(
+                        model,
+                        tokenizer,
+                        data_dir,
+                        device,
+                        max_queries=val_beir_max_queries,
+                    )
+                val_score = blended_val_score(wiki_score, beir_ndcg, val_beir_blend)
                 log.info(
-                    "val_recall@10=%.4f rare_recall@10=%.4f val_score=%.4f step=%s",
+                    "val_recall@10=%.4f rare_recall@10=%.4f wiki_score=%.4f beir_ndcg=%s "
+                    "val_score=%.4f step=%s",
                     recall,
                     rare,
+                    wiki_score,
+                    f"{beir_ndcg:.4f}" if beir_ndcg is not None else "—",
                     val_score,
                     step,
                 )
@@ -549,6 +946,8 @@ def train(
                         "step": step,
                         "val_recall@10": recall,
                         "rare_recall@10": rare,
+                        "wiki_checkpoint_score": wiki_score,
+                        "beir_ndcg@10": beir_ndcg,
                         "val_checkpoint_score": val_score,
                     },
                 )
@@ -576,22 +975,30 @@ def train(
                         recall,
                         rare,
                     )
+                    if save_step_checkpoints:
+                        step_dir = out_dir / f"step-{step}"
+                        save_checkpoint(
+                            step_dir,
+                            model,
+                            tokenizer,
+                            extra={
+                                "stage": stage,
+                                "val_checkpoint_score": val_score,
+                                "step": step,
+                                "seed": seed,
+                            },
+                        )
+                        recent_step_ckpts.append(step_dir)
+                        if len(recent_step_ckpts) > 3:
+                            recent_step_ckpts.pop(0)
                 model.train()
+                persist_resume()
+    except KeyboardInterrupt:
+        persist_resume()
+        log.warning("interrupted; resume with --resume --out %s", out_dir)
+        raise
 
-    last_path = out_dir / "last"
-    save_checkpoint(
-        last_path,
-        model,
-        tokenizer,
-        extra={
-            "stage": stage,
-            "val_recall@10": best_recall,
-            "rare_recall@10": best_rare_recall,
-            "val_checkpoint_score": best_val_score,
-            "step": step,
-            "seed": seed,
-        },
-    )
+    persist_resume()
     stats = {
         "best_recall@10": best_recall,
         "best_rare_recall@10": best_rare_recall,
@@ -638,10 +1045,20 @@ def _load_val_cache(
         rare = rare[:max_queries]
         chunks = read_jsonl(chunks_path)
         if queries and chunks:
+            log.info(
+                "val cache tokenize title=%s rare=%s chunks=%s",
+                len(queries),
+                len(rare),
+                len(chunks),
+            )
+            chunk_ids = []
+            for i, chunk in enumerate(chunks, start=1):
+                chunk_ids.append(tokenizer.encode(chunk["text"], max_len=max_len))
+                log_progress(log, i, len(chunks), 10000, "val cache chunks")
             cache = {
                 "kind": "corpus",
                 "query_ids": [tokenizer.encode(r["query"], max_len=max_len) for r in queries],
-                "chunk_ids": [tokenizer.encode(c["text"], max_len=max_len) for c in chunks],
+                "chunk_ids": chunk_ids,
                 "relevant": [set(r["relevant_ids"]) for r in queries],
                 "chunk_ids_str": [c["id"] for c in chunks],
             }
@@ -791,7 +1208,7 @@ def _encode_texts(
     return _encode_id_batches(model, ids, max_len, device, batch_size=batch_size, role=role)
 
 
-def _encode_id_batches(model, seqs, max_len, device, batch_size: int = 64, role: str = "doc"):
+def _encode_id_batches(model, seqs, max_len, device, batch_size: int = 32, role: str = "doc"):
     vecs = []
     for i in range(0, len(seqs), batch_size):
         ids, mask = pad_batch(seqs[i : i + batch_size], max_len=max_len)

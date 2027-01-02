@@ -36,11 +36,11 @@ Phase 1 and Phase 1.1 are **trained and eval’d** on `data/` @128. Rankings: [R
 
 - Phase 1 train + CPU eval + rank (`accuracy_from_eval.py --same-harness-only`).
 - Phase 1.1 train + CPU eval. Rankings are in [REPORT_PHASE1.md](REPORT_PHASE1.md#phase-11--combinations).
-- Phase 2 **E2** (JEPA pretrain → contrastive FT): harness **0.459** vs E1 **conv-w-sw** **0.469** — [REPORT_PHASE2.md](REPORT_PHASE2.md).
+- Phase 2 **E2** (JEPA → contrastive FT): **0.459** vs E1 **0.469**; **E3** (pretrain only): **0.006** — [REPORT_PHASE2.md](REPORT_PHASE2.md).
 
 **Next**
 
-- **Phase 2** — **E3** eval (`jepa/best` without FT), then **2a–2d** on **conv-w-sw** ([ROADMAP.md](ROADMAP.md)). JEPA spec: [JEPA.md](JEPA.md). Linear-w-sw LR check: [REPORT_PHASE1.md](REPORT_PHASE1.md#learning-rate-check-for-linear-w-sw).
+- **Phase 2** — **2a–2d** on **conv-w-sw**; default **2b** is E1-style train on ~2M pairs unless a revised JEPA beats E1 on screening ([ROADMAP.md](ROADMAP.md)).
 - **Scale** the locked winner on ~4–5M pairs ([SCALE.md](SCALE.md)), then export and ship it.
 
 **Not the focus of this page**

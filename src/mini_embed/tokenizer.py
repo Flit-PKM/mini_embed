@@ -40,6 +40,18 @@ class ByteBPE:
             ids = ids[:max_len]
         return ids
 
+    def token_byte_spans(self, text: str) -> list[tuple[int, int]]:
+        """Byte [start, end) in `text.encode("utf-8")` for each id from `encode(text)`."""
+        spans: list[tuple[int, int]] = []
+        byte_pos = 0
+        table = self._token_bytes_table
+        for piece in PRETOK.findall(text):
+            for token in self._encode_piece(piece.encode("utf-8")):
+                n = len(table[token])
+                spans.append((byte_pos, byte_pos + n))
+                byte_pos += n
+        return spans
+
     def decode(self, ids: list[int]) -> str:
         raw = bytearray()
         table = self._token_bytes_table

@@ -81,6 +81,36 @@ def load_model(
     return model, tokenizer, meta
 
 
+def average_checkpoints(paths: list[Path], out: Path, extra: dict | None = None) -> Path:
+    """Element-wise mean of float weights; copies tokenizer/config from first path."""
+    if not paths:
+        raise ValueError("average_checkpoints needs at least one checkpoint")
+    paths = [Path(p) for p in paths]
+    for p in paths:
+        if not (p / "weights.pt").is_file():
+            raise FileNotFoundError(p / "weights.pt")
+    first_model, tokenizer, meta = load_model(paths[0], device="cpu", packed=False)
+    states = [torch.load(p / "weights.pt", map_location="cpu", weights_only=True) for p in paths]
+    keys = states[0].keys()
+    avg = {
+        k: sum(s[k].float() for s in states) / len(states)
+        for k in keys
+        if torch.is_floating_point(states[0][k])
+    }
+    for k in keys:
+        if k not in avg:
+            avg[k] = states[0][k]
+    first_model.load_state_dict(avg, strict=False)
+    blend_meta = {
+        **(extra or {}),
+        "averaged_from": [str(p) for p in paths],
+        "stage": (extra or {}).get("stage", meta.get("stage", "soup")),
+    }
+    save_checkpoint(out, first_model, tokenizer, extra=blend_meta)
+    log.info("averaged %s checkpoints -> %s", len(paths), out)
+    return out
+
+
 def _model_id(cfg: dict, tokenizer: ByteBPE, weights_path: Path) -> str:
     digest = hashlib.sha256()
     digest.update(

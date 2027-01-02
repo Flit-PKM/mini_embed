@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import time
 from pathlib import Path
 
@@ -58,12 +59,16 @@ def load_or_tokenize(
             return ids
         log.info("token cache stale path=%s", cache_path)
     log.info("tokenizing n=%s cache=%s", len(texts), cache_path)
-    ids = [embedder.tokenizer.encode(t, max_len=embedder.max_len) for t in texts]
+    ids = []
+    for i, text in enumerate(texts, start=1):
+        ids.append(embedder.tokenizer.encode(text, max_len=embedder.max_len))
+        log_progress(log, i, len(texts), 5000, "tokenizing")
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(
         json.dumps({"source_sha256": source_sha256, "ids": ids}),
         encoding="utf-8",
     )
+    log.info("wrote token cache path=%s n=%s", cache_path, len(ids))
     return ids
 
 
@@ -118,10 +123,12 @@ def load_or_bm25(data_dir: Path, chunks: list[dict], queries: list[dict], k: int
     log.info("bm25 scoring chunks=%s queries=%s", len(chunks), len(queries))
     result = bm25_wikipedia(chunks, queries, k=k)
     cache_path.write_text(json.dumps({"key": key, "bm25": result}), encoding="utf-8")
+    log.info("wrote bm25 cache path=%s", cache_path)
     return result
 
 
 def _bm25_index(docs: list[list[str]]) -> dict:
+    log.info("bm25 index build docs=%s", len(docs))
     n_docs = max(len(docs), 1)
     avgdl = sum(len(doc) for doc in docs) / n_docs
     df: dict[str, int] = {}
@@ -129,12 +136,14 @@ def _bm25_index(docs: list[list[str]]) -> dict:
         for tok in set(doc):
             df[tok] = df.get(tok, 0) + 1
     inverted: dict[str, list[tuple[int, int]]] = {}
-    for i, doc in enumerate(docs):
+    for i, doc in enumerate(docs, start=1):
         tf: dict[str, int] = {}
         for tok in doc:
             tf[tok] = tf.get(tok, 0) + 1
         for tok, freq in tf.items():
-            inverted.setdefault(tok, []).append((i, freq))
+            inverted.setdefault(tok, []).append((i - 1, freq))
+        log_progress(log, i, len(docs), 10000, "bm25 index docs")
+    log.info("bm25 index ready docs=%s terms=%s", len(docs), len(inverted))
     return {"docs": docs, "n_docs": n_docs, "avgdl": avgdl, "df": df, "inverted": inverted}
 
 
@@ -162,10 +171,11 @@ def _bm25_rank(index: dict, query: str, doc_ids: list[str], k: int) -> list[str]
 def bm25_wikipedia(chunks: list[dict], queries: list[dict], k: int = 10) -> dict:
     docs = [_word_tokens(chunk["text"]) for chunk in chunks]
     index = _bm25_index(docs)
+    log.info("bm25 wiki score queries=%s", len(queries))
     any_ranks: dict[str, list[int | None]] = {"title": [], "lead": [], "rare": []}
     first_ranks: dict[str, list[int | None]] = {"title": [], "lead": [], "rare": []}
     chunk_ids = [chunk["id"] for chunk in chunks]
-    for row in queries:
+    for n, row in enumerate(queries, start=1):
         ranked = _bm25_rank(index, row["query"], chunk_ids, k)
         kind = row.get("kind") or "title"
         relevant = set(row["relevant_ids"])
@@ -176,6 +186,7 @@ def bm25_wikipedia(chunks: list[dict], queries: list[dict], k: int = 10) -> dict
         first_ranks.setdefault(kind, []).append(
             next((i for i, doc_id in enumerate(ranked, start=1) if doc_id == first_id), None)
         )
+        log_progress(log, n, len(queries), 500, "bm25 wiki queries")
     return {
         "any_chunk": {
             kind: _recall_mrr(kind_ranks, k) for kind, kind_ranks in any_ranks.items() if kind_ranks
@@ -206,7 +217,7 @@ def bm25_beir(
     recalls = []
     mrrs = []
     ndcgs = []
-    for row, query in zip(queries, truncated_queries, strict=True):
+    for n, (row, query) in enumerate(zip(queries, truncated_queries, strict=True), start=1):
         qid = str(row["_id"])
         ranked = _bm25_rank(index, query, doc_ids, k)
         relevant = {cid for cid, score in qrels[qid].items() if score > 0}
@@ -219,6 +230,7 @@ def bm25_beir(
                 break
         mrrs.append(rr)
         ndcgs.append(_ndcg(ranked, qrels[qid], k))
+        log_progress(log, n, len(queries), 50, "bm25 beir queries")
     n = max(len(queries), 1)
     return {
         f"recall@{k}": float(np.mean(recalls) if recalls else 0.0),
@@ -267,6 +279,7 @@ def load_or_bm25_beir(
     result = bm25_beir(docs, queries, qrels, tokenizer, max_len, k=k)
     if cache_path is not None:
         cache_path.write_text(json.dumps({"key": key, "bm25": result}), encoding="utf-8")
+        log.info("wrote bm25 beir cache path=%s", cache_path)
     return result
 
 
@@ -324,8 +337,10 @@ def eval_wikipedia(
     chunks_by_article: dict[str, list[dict]] = {}
     for chunk in chunks:
         chunks_by_article.setdefault(str(chunk.get("article") or chunk["id"]), []).append(chunk)
+    log.info("wikipedia encode queries n=%s", len(query_ids))
     qvecs, qspars = embedder.encode_ids_sparse(query_ids, batch_size=128, role="query")
     qvecs = prefix_normalize(qvecs, index.dim)
+    log.info("wikipedia search queries n=%s", len(queries))
     for n, row in enumerate(queries, start=1):
         sparse = qspars[n - 1] if sparse_weight else None
         hits = index.search(qvecs[n - 1], k=k, query_sparse=sparse, article_pool=False)
@@ -372,6 +387,8 @@ def eval_beir(
     sparse_weight: float = 0.0,
     binary_rescore: bool = False,
     dim: int | None = None,
+    max_queries: int | None = None,
+    max_queries_seed: int = 42,
 ) -> tuple[dict, Index]:
     spec = BEIR_DATASETS.get(name)
     corpus_id = spec["corpus"] if spec else f"BeIR/{name}"
@@ -409,6 +426,11 @@ def eval_beir(
         cid = str(row["corpus-id"] if "corpus-id" in row else row.get("corpus_id"))
         qrels.setdefault(qid, {})[cid] = int(row["score"])
     query_rows = [q for q in queries if str(q["_id"]) in qrels]
+    if max_queries is not None and len(query_rows) > max_queries:
+        rng = random.Random(max_queries_seed + hash(name) % 10000)
+        query_rows = list(query_rows)
+        rng.shuffle(query_rows)
+        query_rows = query_rows[:max_queries]
     log.info("BEIR %s docs=%s queries=%s", name, len(docs), len(query_rows))
     doc_texts = [d["text"] for d in docs]
     qtexts = [(q.get("text") or q.get("title") or "").strip() for q in query_rows]
@@ -436,6 +458,7 @@ def eval_beir(
             binary_rescore=binary_rescore,
             dim=dim,
         )
+        log.info("BEIR %s encode queries n=%s", name, len(query_ids))
         qvecs, qspars = embedder.encode_ids_sparse(query_ids, batch_size=128, role="query")
     else:
         index = Index.build(
@@ -448,8 +471,10 @@ def eval_beir(
             dim=dim,
         )
         qids = [embedder.tokenizer.encode(t, max_len=embedder.max_len) for t in qtexts]
+        log.info("BEIR %s encode queries n=%s", name, len(qids))
         qvecs, qspars = embedder.encode_ids_sparse(qids, batch_size=128, role="query")
     qvecs = prefix_normalize(qvecs, index.dim)
+    log.info("BEIR %s search queries n=%s", name, len(query_rows))
     ndcgs = []
     recalls = []
     mrrs = []
@@ -602,11 +627,18 @@ def run_eval(
     else:
         encode_device = device
     log.info(
-        "eval start ckpt=%s data=%s beir=%s device=%s",
+        "eval start ckpt=%s data=%s beir=%s device=%s index_dtype=%s "
+        "article_pool=%s sparse_weight=%s binary_rescore=%s dims=%s out=%s",
         ckpt,
         data_dir,
         beir,
         encode_device,
+        index_dtype,
+        article_pool,
+        sparse_weight,
+        binary_rescore,
+        dims,
+        out_path,
     )
     embedder = Embedder.load(ckpt, device=encode_device)
     report: dict = {
@@ -637,6 +669,7 @@ def run_eval(
     if (data_dir / "pairs_val.jsonl").exists():
         sample = [r["query"] for r in read_jsonl(data_dir / "pairs_val.jsonl")[:64]]
     if sample:
+        log.info("latency eval n=%s", len(sample))
         cpu_embedder = (
             embedder if encode_device == "cpu" else Embedder.load(ckpt, device="cpu")
         )

@@ -71,7 +71,7 @@ Most of the tuning happens on the cheaper dataset. The JEPA comparison below is 
 
 ### 2-jepa. JEPA pretrain comparison (same harness)
 
-On **conv-w-sw**, compare contrastive-only training with a JEPA pretrain stage. Spec, loss, and E1–E6: [JEPA.md](JEPA.md). **E2** (pretrain → `train --init`) finished at harness **0.459** vs E1 **0.469** — [REPORT_PHASE2.md](REPORT_PHASE2.md). **E3** (eval `jepa/best` without contrastive FT) is still open; it separates “did pretrain learn retrieval geometry?” from “did FT ruin or finish the job?”. Do not carry this JEPA recipe into 2b unless E3 or a revised E2 beats E1. Judge on the same `data/` @128 harness as Phase 1.1.
+On **conv-w-sw**, compare contrastive-only training with a JEPA pretrain stage. Spec: [JEPA.md](JEPA.md). **E2** **0.459** vs E1 **0.469**; **E3** (pretrain-only) **0.006** — pair training is required; monolithic JEPA weights are not search-ready ([REPORT_PHASE2.md](REPORT_PHASE2.md)). Do not carry this JEPA recipe into 2b; default 2b path is E1-style unless a revised JEPA beats E1 on screening.
 
 ### 2a. Screen training settings on `data/`
 

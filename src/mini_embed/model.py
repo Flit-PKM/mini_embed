@@ -116,9 +116,10 @@ class SequenceRelPosBias(nn.Module):
         idx = self.rel_pos_idx[:seq, :seq]
         pair = self.rel_bias(idx)
         key_mask = pad_mask.to(dtype=h.dtype)
-        weighted = pair.unsqueeze(0) * key_mask.unsqueeze(1).unsqueeze(-1)
+        # Masked pair mean without materializing [B, T, T, D].
+        bias = torch.einsum("tkd,bk->btd", pair, key_mask)
         denom = key_mask.sum(dim=-1, keepdim=True).clamp_min(1.0).unsqueeze(-1)
-        return h + weighted.sum(dim=2) / denom
+        return h + bias / denom
 
 
 def _masked_depthwise_conv(

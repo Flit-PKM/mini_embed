@@ -12,6 +12,7 @@ from pathlib import Path
 
 from datasets import load_dataset
 
+from mini_embed.chunking import chunk_token_ranges
 from mini_embed.config import MAX_LEN, VOCAB_SIZE
 from mini_embed.log import ensure_logging, get_logger, log_progress
 from mini_embed.tokenizer import ByteBPE, train_bpe
@@ -29,6 +30,17 @@ PAIR_CAPS = {
     "nli": 150_000,
     "stackexchange": 100_000,
     "quora": 100_000,
+}
+
+# ROADMAP §Scale — ~4M pairs, 256-token chunks (prod retrain after lock).
+SCALE_PAIR_CAPS = {
+    "wikipedia": 1_000_000,
+    "msmarco": 500_000,
+    "nq": 100_000,
+    "gooaq": 2_000_000,
+    "nli": 500_000,
+    "stackexchange": 500_000,
+    "quora": 200_000,
 }
 
 DATASETS = {
@@ -157,19 +169,7 @@ def article_split(article_id: str) -> str:
 
 
 def chunk_token_ids(ids: list[int], max_len: int = MAX_LEN, overlap: int = 32) -> list[list[int]]:
-    if not ids:
-        return []
-    if len(ids) <= max_len:
-        return [ids]
-    step = max(max_len - overlap, 1)
-    chunks = []
-    for start in range(0, len(ids), step):
-        piece = ids[start : start + max_len]
-        if piece:
-            chunks.append(piece)
-        if start + max_len >= len(ids):
-            break
-    return chunks
+    return [ids[a:b] for a, b in chunk_token_ranges(len(ids), max_len=max_len, overlap=overlap)]
 
 
 def _sentences(text: str) -> list[str]:
@@ -610,6 +610,141 @@ def backfill_train_chunks(
     return stats
 
 
+def _passage_chunks_from_text(
+    text: str,
+    chunk_id: str,
+    article_id: str,
+    title: str,
+    source: str,
+    tokenizer: ByteBPE,
+    max_len: int,
+) -> list[dict]:
+    text = (text or "").strip()
+    if len(text) < 80:
+        return []
+    ids = tokenizer.encode(text)
+    windows = chunk_token_ids(ids, max_len=max_len, overlap=32)
+    out: list[dict] = []
+    for i, window in enumerate(windows):
+        out.append(
+            {
+                "id": f"{chunk_id}:{i}",
+                "article": article_id,
+                "title": title,
+                "text": tokenizer.decode(window),
+                "source": source,
+            }
+        )
+    return out
+
+
+def backfill_train_chunks_broad(
+    data_dir: Path,
+    *,
+    sources: str = "wiki,gooaq,msmarco",
+    out_name: str = "train_chunks_broad.jsonl",
+    max_gooaq: int = 50_000,
+    max_msmarco: int = 50_000,
+    max_len: int | None = None,
+) -> dict:
+    """Append passage-level chunks from supervised sources (never SciFact/NFCorpus)."""
+    ensure_logging()
+    tok_path = data_dir / "tokenizer.json"
+    if not tok_path.is_file():
+        raise FileNotFoundError(f"missing {tok_path}")
+    manifest_path = data_dir / "manifest.json"
+    max_len = int(
+        max_len
+        or (
+            json.loads(manifest_path.read_text(encoding="utf-8")).get("max_len")
+            if manifest_path.is_file()
+            else MAX_LEN
+        )
+        or MAX_LEN
+    )
+    tokenizer = ByteBPE.load(tok_path)
+    want = {s.strip() for s in sources.split(",") if s.strip()}
+    rows: list[dict] = []
+    source_counts: dict[str, int] = {}
+
+    if "wiki" in want:
+        wiki_stats = backfill_train_chunks(data_dir, max_len=max_len)
+        rows.extend(read_jsonl(data_dir / "train_chunks.jsonl"))
+        source_counts["wikipedia"] = wiki_stats["train_chunks"]
+
+    if "gooaq" in want:
+        n = 0
+        for i, pair in enumerate(_gooaq_pairs()):
+            if i >= max_gooaq:
+                break
+            pos = pair.get("positive") or ""
+            rows.extend(
+                _passage_chunks_from_text(
+                    pos,
+                    f"gooaq-{i}",
+                    f"gooaq-{i}",
+                    "",
+                    "gooaq",
+                    tokenizer,
+                    max_len,
+                )
+            )
+            n += 1
+        source_counts["gooaq"] = n
+
+    if "msmarco" in want:
+        n = 0
+        for i, pair in enumerate(_msmarco_pairs()):
+            if i >= max_msmarco:
+                break
+            pos = pair.get("positive") or ""
+            rows.extend(
+                _passage_chunks_from_text(
+                    pos,
+                    f"msmarco-{i}",
+                    f"msmarco-{i}",
+                    "",
+                    "msmarco",
+                    tokenizer,
+                    max_len,
+                )
+            )
+            n += 1
+        source_counts["msmarco"] = n
+
+    out_path = data_dir / out_name
+    written = _write_jsonl(out_path, rows)
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["train_chunk_sources"] = source_counts
+        manifest["train_chunks_broad_sha256"] = file_sha256(out_path)
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    stats = {
+        "train_chunks": written,
+        "path": str(out_path.name),
+        "source_counts": source_counts,
+    }
+    log.info("broad train_chunks written n=%s -> %s counts=%s", written, out_path, source_counts)
+    return stats
+
+
+def filter_jsonl_by_source(rows: list[dict], patterns: str | None) -> list[dict]:
+    if not patterns or not patterns.strip():
+        return rows
+    tokens = [p.strip() for p in patterns.split(",") if p.strip()]
+
+    def matches(source: str) -> bool:
+        for pat in tokens:
+            if pat.endswith("*"):
+                if source.startswith(pat[:-1]):
+                    return True
+            elif source == pat or source.startswith(f"{pat}-"):
+                return True
+        return False
+
+    return [r for r in rows if matches(str(r.get("source") or ""))]
+
+
 def prepare_dataset(
     out_dir: Path = DATA_DIR,
     max_articles: int = 100_000,
@@ -619,13 +754,15 @@ def prepare_dataset(
     rare_pairs: bool = True,
     vocab_size: int = VOCAB_SIZE,
     max_len: int = MAX_LEN,
+    pair_caps: dict[str, int] | None = None,
 ) -> dict:
     ensure_logging()
+    caps = pair_caps or PAIR_CAPS
     rng = random.Random(seed)
     out_dir.mkdir(parents=True, exist_ok=True)
     log.info(
         "prepare start out=%s max_articles=%s tokenizer_samples=%s skip_supervised=%s "
-        "seed=%s rare_pairs=%s vocab_size=%s max_len=%s",
+        "seed=%s rare_pairs=%s vocab_size=%s max_len=%s pair_caps=%s",
         out_dir,
         max_articles,
         tokenizer_samples,
@@ -634,13 +771,14 @@ def prepare_dataset(
         rare_pairs,
         vocab_size,
         max_len,
+        caps,
     )
 
     supervised_pool: ThreadPoolExecutor | None = None
     supervised_fut = None
     if not skip_supervised:
         supervised_pool = ThreadPoolExecutor(max_workers=1)
-        supervised_fut = supervised_pool.submit(load_supervised_pairs)
+        supervised_fut = supervised_pool.submit(load_supervised_pairs, caps)
         log.info("loading supervised pairs in background")
 
     wiki = _load("wikipedia")
@@ -686,7 +824,7 @@ def prepare_dataset(
     wiki_pairs, wiki_chunks = wikipedia_pairs_and_chunks(
         tokenizer, max_articles=max_articles, max_len=max_len, articles=cached_articles
     )
-    train_pairs = cap_wiki_articles(wiki_pairs["train"], PAIR_CAPS["wikipedia"], rng)
+    train_pairs = cap_wiki_articles(wiki_pairs["train"], caps["wikipedia"], rng)
     val_pairs = list(wiki_pairs["val"])
     token_counts = title_token_counts(wiki_pairs["train"])
     if rare_pairs:
@@ -733,7 +871,7 @@ def prepare_dataset(
         "vocab_size": vocab_size,
         "max_len": max_len,
         "wiki_sample_rule": WIKI_SAMPLE_RULE,
-        "pair_caps": PAIR_CAPS,
+        "pair_caps": caps,
         "datasets": DATASETS,
         "tokenizer_fingerprint": tokenizer.fingerprint(),
         "train_source_counts": source_counts(train_pairs),
@@ -747,3 +885,27 @@ def prepare_dataset(
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     log.info("prepare done counts=%s train_sources=%s", stats, manifest["train_source_counts"])
     return manifest
+
+
+def prepare_scale(
+    out_dir: Path = Path("data/scale"),
+    *,
+    max_articles: int = 400_000,
+    tokenizer_samples: int = 40_000,
+    seed: int = 42,
+    rare_pairs: bool = True,
+    vocab_size: int = VOCAB_SIZE,
+) -> dict:
+    """~4M-pair prod corpus per ROADMAP §Scale (256 tokens, raised PAIR_CAPS)."""
+    log.info("prepare_scale out=%s max_articles=%s", out_dir, max_articles)
+    return prepare_dataset(
+        out_dir=out_dir,
+        max_articles=max_articles,
+        tokenizer_samples=tokenizer_samples,
+        seed=seed,
+        skip_supervised=False,
+        rare_pairs=rare_pairs,
+        vocab_size=vocab_size,
+        max_len=256,
+        pair_caps=SCALE_PAIR_CAPS,
+    )

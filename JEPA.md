@@ -23,7 +23,7 @@ Phase map: [PHASES.md](PHASES.md). Plan: [ROADMAP.md](ROADMAP.md). Pipeline glos
 | **Val during pretrain** | Same **0.4× title + 0.6× rare** Wikipedia val recall as `train` |
 | **Scripts** | [`scripts/train_phase2_jepa.sh`](scripts/train_phase2_jepa.sh), [`scripts/train_phase2_jepa_ft.sh`](scripts/train_phase2_jepa_ft.sh) |
 
-Same-harness JEPA scores: **E2** done ([REPORT_PHASE2.md](REPORT_PHASE2.md#results-e2-pretrain--pair-training-vs-e1-pair-training-only)); **E3** pretrain-only eval not run yet ([why E3](REPORT_PHASE2.md#why-e3-exists)).
+Same-harness: **E2** **0.459**, **E3** **0.006** (pretrain-only; pair training required). [REPORT_PHASE2.md](REPORT_PHASE2.md#results-e3-jepa-pretrain-only).
 
 ---
 

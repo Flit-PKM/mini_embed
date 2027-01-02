@@ -4,6 +4,7 @@ from mini_embed.checkpoint import load_model, save_checkpoint
 from mini_embed.config import ModelConfig
 from mini_embed.model import (
     DualEncoder,
+    SequenceRelPosBias,
     SphereEncoder,
     TernaryLinear,
     build_model,
@@ -124,6 +125,31 @@ def test_packed_ternary_cpu_load(tmp_path):
         assert all(m.packed for m in gpu.modules() if isinstance(m, TernaryLinear))
         gpu_out = gpu(ids.to("cuda"), mask.to("cuda")).cpu()
         assert torch.allclose(out, gpu_out, atol=1e-4)
+
+
+def test_seq_rel_pos_matches_masked_pair_mean():
+    cfg = ModelConfig(
+        vocab_size=512,
+        dim=32,
+        n_layers=1,
+        n_heads=4,
+        ffn_dim=64,
+        max_len=16,
+        mixer="conv",
+        rel_pos=True,
+        conv_stem=True,
+    )
+    mod = SequenceRelPosBias(cfg)
+    h = torch.randn(3, 7, cfg.dim)
+    mask = torch.ones(3, 7)
+    mask[0, -2:] = 0
+    pair = mod.rel_bias(mod.rel_pos_idx[:7, :7])
+    key_mask = mask.to(dtype=h.dtype)
+    weighted = pair.unsqueeze(0) * key_mask.unsqueeze(1).unsqueeze(-1)
+    denom = key_mask.sum(dim=-1, keepdim=True).clamp_min(1.0).unsqueeze(-1)
+    expected = h + weighted.sum(dim=2) / denom
+    got = mod(h, mask)
+    assert torch.allclose(got, expected, atol=1e-5)
 
 
 def test_phase1_building_blocks_unit_outputs():

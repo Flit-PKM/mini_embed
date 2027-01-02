@@ -1,11 +1,14 @@
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import torch
 
 from mini_embed.bundle import export_bundle, validate_model_dir
-from mini_embed.chunking import chunk_note_texts, compose_note_text
+from mini_embed.chunking import chunk_note_spans, chunk_note_texts, compose_note_text
 from mini_embed.cli import main
 from mini_embed.config import ModelConfig
 from mini_embed.pipeline import embed_query, index_note
@@ -47,6 +50,21 @@ def test_chunk_note_texts_single_window(tmp_path: Path):
     texts = chunk_note_texts("Hello", "short body", tok, max_len=64)
     assert len(texts) == 1
     assert "Hello" in texts[0]
+    spans = chunk_note_spans("Hello", "short body", tok, max_len=64)
+    note = compose_note_text("Hello", "short body")
+    assert spans[0]["start"] == 0
+    assert spans[0]["end"] == len(note)
+    assert note[spans[0]["start"] : spans[0]["end"]] == spans[0]["text"]
+    long_body = "word " * 80
+    long_spans = chunk_note_spans("Title", long_body, tok, max_len=16, overlap=4)
+    composed = compose_note_text("Title", long_body)
+    assert len(long_spans) > 1
+    assert long_spans[0]["start"] == 0
+    assert long_spans[-1]["end"] == len(composed)
+    for span in long_spans:
+        assert composed[span["start"] : span["end"]] == span["text"]
+        assert span["start"] < span["end"]
+    assert long_spans[1]["start"] < long_spans[0]["end"]
 
 
 @pytest.fixture
@@ -74,6 +92,19 @@ def tiny_bundle(tmp_path: Path) -> Path:
         model_version="0",
     )
     validate_model_dir(bundle)
+    readme = bundle / "README.md"
+    assert readme.is_file()
+    text = readme.read_text(encoding="utf-8")
+    assert "flit-embed-test" in text
+    assert "index-note" in text
+    assert "embed-query" in text
+    assert "Training provenance" not in text
+    assert "Re-export" not in text
+    assert '"chunks"' in text
+    assert '"embedding"' in text
+    assert (bundle / "embed.py").is_file()
+    assert (bundle / "requirements.txt").is_file()
+    assert (bundle / "mini_embed" / "serve.py").is_file()
     return bundle
 
 
@@ -88,6 +119,11 @@ def test_index_note_and_embed_query(tiny_bundle: Path):
     assert note["normalized"] is True
     assert note["chunks"]
     assert note["chunks"][0]["ordinal"] == 0
+    composed = "My title\n\nbody text about something"
+    chunk0 = note["chunks"][0]
+    assert chunk0["start"] == 0
+    assert chunk0["end"] == len(composed)
+    assert composed[chunk0["start"] : chunk0["end"]] == chunk0["text"]
     emb = note["chunks"][0]["embedding"]
     assert len(emb) == 32
     norm = sum(x * x for x in emb) ** 0.5
@@ -138,6 +174,26 @@ def test_smoke_train_relpos_cuda():
         device="cuda",
         steps=2,
     )
+
+
+def test_shipped_embed_py_runs_without_repo_package(tiny_bundle: Path):
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(tiny_bundle / "embed.py"),
+            "embed-query",
+            "--text",
+            "hello",
+        ],
+        cwd=tiny_bundle,
+        check=True,
+        capture_output=True,
+        text=True,
+        env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+    )
+    out = json.loads(proc.stdout)
+    assert out["model_id"] == "flit-embed-test"
+    assert len(out["embedding"]) == 32
 
 
 def test_cli_embed_query(capsys, tiny_bundle: Path):

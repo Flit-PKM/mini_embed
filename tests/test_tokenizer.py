@@ -37,6 +37,22 @@ def _train_bpe_recount(texts: list[str], vocab_size: int) -> list[tuple[int, int
     return merges
 
 
+def test_token_byte_spans_cover_utf8():
+    tok = train_bpe(["café naïve 😀", "hello world"], vocab_size=300)
+    text = "café 😀\n\nnaïve"
+    ids = tok.encode(text)
+    spans = tok.token_byte_spans(text)
+    raw = text.encode("utf-8")
+    assert len(spans) == len(ids)
+    rebuilt = bytearray()
+    table = tok._token_bytes_table
+    for token, (a, b) in zip(ids, spans, strict=True):
+        piece = table[token]
+        assert raw[a:b] == piece
+        rebuilt.extend(piece)
+    assert bytes(rebuilt) == raw
+
+
 def test_roundtrip_ascii_punct_unicode():
     tok = train_bpe(
         [

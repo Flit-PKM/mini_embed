@@ -2,7 +2,9 @@
 
 This page is about one question: does an extra first step, where the model learns from plain text with no labels, help our best model from Phase 1.1?
 
-**JEPA** is that first step. The model hides part of a text chunk and tries to guess the meaning of the hidden part from the rest. I still treat JEPA as the main direction. The hope is better search on topics the model never trained on.
+**JEPA** is that first step. The model hides part of a text chunk and tries to guess the meaning of the hidden part from the rest.
+
+**Screening so far:** E2 (JEPA then pair training) **0.459** vs E1 **0.469**. E3 (JEPA only) **0.006** — pretrain alone is not a retrieval model; pair training is required. No JEPA recipe has beaten E1 yet.
 
 The model under test is **conv-w-sw**, the Phase 1.1 winner. Phase 2 keeps that design fixed. It changes **training**, and later **serving** (smaller downloads, faster search).
 
@@ -40,7 +42,8 @@ Those four scores become one **accuracy** number. The two outside sets count twi
 ```bash
 uv run python scripts/accuracy_from_eval.py --same-harness-only \
   artifacts/phase1_1/conv-w-sw-eval.json \
-  artifacts/phase2/conv-w-sw/jepa-ft-eval.json
+  artifacts/phase2/conv-w-sw/jepa-ft-eval.json \
+  artifacts/phase2/conv-w-sw/jepa-eval.json
 ```
 
 ---
@@ -53,7 +56,7 @@ All three use the **same** network shape.
 | --- | --- | --- |
 | **E1** | Train only on “question ↔ correct passage” pairs, starting from random weights. This is the Phase 1.1 winner. | Done |
 | **E2** | One full JEPA pass on all train chunks, then one full pair-training run (same recipe as E1). Not alternating rounds. | Done |
-| **E3** | Stop after the unlabeled practice. Skip pair training. Test whether that alone is already good enough to search. | Not run yet |
+| **E3** | Stop after the unlabeled practice. Skip pair training. Test whether that alone is already good enough to search. | Done — see [E3 results](#results-e3-jepa-pretrain-only) |
 
 **Contrastive training** (pair training) shows the model a question and the passage that should match. It pulls those two fingerprints together and pushes other passages away.
 
@@ -61,16 +64,12 @@ All three use the **same** network shape.
 
 E2 mixes two stories: “Did unlabeled practice help?” and “Did pair training finish the job without breaking anything?” E3 answers only the first.
 
-- If E3 is weak, pretraining alone did not learn search-ready fingerprints.
-- If E3 is decent but E2 trails E1 (what the first recipe did), pair training — or **how** I ran it — may be wiping out useful weights.
+- **E3 result:** pretraining alone did **not** learn search-ready fingerprints (**0.006** accuracy).
+- If E3 were decent but E2 trailed E1, pair training — or **how** it was run — would be the suspect. Observed: E3 is near zero; E2’s gap vs E1 is not “fine-tune ruined a good encoder.”
 - If E3 beat E1, I would ask whether pair training is even needed.
 - If E3 shows clear topic structure (same-subject notes lining up) but weaker search scores, JEPA is learning the right shape, and the hand-off to pair training is where it is lost. The topic checks below are how I see that.
 
-Run E3 (CPU, ~15–20 minutes):
-
-```bash
-./scripts/eval_phase2_jepa_e3.sh
-```
+E3 eval: `./scripts/eval_phase2_jepa_e3.sh` (CPU, ~15–20 minutes). Output: `artifacts/phase2/conv-w-sw/jepa-eval.json`.
 
 ---
 
@@ -86,7 +85,7 @@ Run E3 (CPU, ~15–20 minutes):
 
 E2 scored **0.459**. E1 scored **0.469**. That is about one point on overall accuracy. Speed and file size are essentially the same. The extra training did not make a cheaper or faster model.
 
-This first JEPA recipe **has not beaten the baseline yet**. One seed, and a gap of about one point, sits inside the noise caveat above. That is a reason to change the recipe. It is not a reason to drop JEPA. I still expect JEPA to be the better path for outside-topic search, once pretraining and the hand-off to pair training are set up properly.
+This JEPA recipe **has not beaten the baseline** (E2 **0.459**). E3 shows the pretrain stage alone does not deliver search. Further JEPA work is optional screening only unless a revised recipe beats E1; the default path to 2b is E1-style training on more pairs.
 
 ### Where E2 lost ground
 
@@ -104,7 +103,37 @@ During E2’s pair-training phase, the **internal** Wikipedia check scores looke
 
 ### What E2 means for the next step
 
-Keep JEPA as the main direction. Run **E3** next. If I revisit JEPA, change the recipe (see the JEPA model section below) rather than repeating the same run.
+E2 still trails E1. Pair training after JEPA is **required** for search—see E3 below—not optional polish.
+
+---
+
+## Results: E3 (JEPA pretrain only)
+
+Checkpoint: `artifacts/phase2/conv-w-sw/jepa/best` (`stage`: `jepa-pretrain`, saved at pretrain step **4500** on Wikipedia val ≈ **0.004**—the same useless signal as during pretrain logs). Full harness eval, CPU encode, same test as E1/E2.
+
+### Summary (ranked with E1 and E2)
+
+| Model | Overall accuracy | Cross-topic | Wikipedia title | Wikipedia rare | SciFact nDCG@10 | NFCorpus nDCG@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **E1 (baseline)** | **0.469** | **0.253** | **0.977** | **0.826** | **0.337** | **0.169** |
+| E2 (JEPA → pair train) | 0.459 | 0.239 | 0.975 | 0.822 | 0.311 | 0.167 |
+| **E3 (JEPA only)** | **0.006** | **0.008** | **0.002** | **0.002** | **0.000** | **0.015** |
+
+E3 is **not** marginally weak—it is **broken for retrieval** on this harness. Wikipedia title recall@10 ≈ **0.002** (random-level on ~5k queries). SciFact nDCG@10 is **0.000** (recall@10 **0** on 300 queries). NFCorpus is near zero (**0.015** nDCG). Overall accuracy **0.006** vs BM25 **0.590** and E1 **0.469**.
+
+### How to read E3 vs E2
+
+- E3 answers whether the JEPA encoder, **without** contrastive training, is already a search model. **No.** Span pretraining alone does not produce query–passage geometry on this stack.
+- E2 at **0.459** is **far** above E3 (**0.006**). Almost all retrieval ability on E2 comes from the **pair-training stage**, not from exporting the pretrained weights as-is.
+- E2 still **below** E1 means JEPA pretrain + full-strength fine-tune did not beat training from scratch—but E3 rules out the story “pretrain was great and fine-tune ruined it.” Pretrain was not search-ready; fine-tune did the real work and still did not fully match scratch.
+
+### Implications
+
+1. **Do not** eval `jepa/best` as a product checkpoint. **Do not** spend 2b GPU on JEPA-only deployment.
+2. **Default next training run:** E1-style **conv-w-sw on ~2M pairs** (2b) unless a **revised** JEPA recipe beats E1 on screening after code/recipe changes (E4/E5, gentler hand-off, interleaving)—not another Wikipedia-only monolithic pretrain as run here.
+3. JEPA internal val (~0.004) and collapse monitors during pretrain **do not** predict this harness. Training val on pairs during E2 was also misleading vs SciFact; E3 is the extreme case: zero BEIR signal from pretrain-only weights.
+
+Eval JSON: `artifacts/phase2/conv-w-sw/jepa-eval.json`. Rank command includes all three rows (see [Compare scores yourself](#how-i-decide-if-a-model-is-good)).
 
 ---
 
@@ -223,21 +252,19 @@ Nothing in serving (index format, hybrid search, faster lookup) has to be in pla
 
 ## JEPA model (pretrain, then pair training; E2/E3 and successors)
 
-This is the same **conv-w-sw** shape, with a JEPA pass first. E2 screening score: **0.459**. E3 is not run yet. JEPA stays the main direction for outside-topic search. The first recipe has not beaten E1 yet.
+This is the same **conv-w-sw** shape, with a JEPA pass first. E2 screening: **0.459**. **E3: 0.006** — pretrain-only is not viable for search ([E3 results](#results-e3-jepa-pretrain-only)). No JEPA recipe has beaten E1 **0.469** yet.
 
 ### Training
 
-**Run E3 first**
+**E3 — done (pretrain-only harness)**
 
-- **What:** Test the pretrained checkpoint with no pair training.
-- **Why:** I need to know whether unlabeled practice learned anything useful for search, separate from whether pair training helped or hurt.
-- **Test:** `./scripts/eval_phase2_jepa_e3.sh` (CPU, ~15–20 minutes). Same harness as E1 and E2.
-- **Done when:** `artifacts/phase2/conv-w-sw/jepa-eval.json` exists and is ranked next to E1 **0.469** and E2 **0.459**.
+- **Outcome:** **0.006** accuracy. Pretrained weights alone are not a retrieval model on this harness.
+- **Artifact:** `artifacts/phase2/conv-w-sw/jepa-eval.json`.
 
 **Gentler hand-off from pretraining to pair training**
 
 - **What:** After JEPA, train on pairs more softly: lower learning rate such as `1e-4`, fewer than 2 epochs, or freeze the lower layers at first.
-- **Why:** E2 used the same pair recipe as training from scratch (2 epochs at `3e-4`). That likely overwrites what pretraining learned. The SciFact drop, next to a strong Wikipedia check score, fits that story.
+- **Why:** E2 used the same pair recipe as training from scratch (2 epochs at `3e-4`). E3 shows fine-tune is **mandatory**; gentler hand-off is only worth screening if a future pretrain variant shows non-zero E3 or beats E1 after FT—not to “save” the current `jepa/best`.
 - **Test:** After E3, short screening runs on `data/`. Compare each hand-off to E1 on the same harness. Only a recipe that beats E1 on screening goes to 2b.
 - **Done when:** One hand-off recipe is chosen (or E3 shows the pretrained encoder is too weak to bother), and the choice is written down.
 
@@ -273,7 +300,7 @@ Skip query-only strings (too short) and huge generic web crawls until chunking m
 
 - **What:** E4 tries other anti-collapse rules. E5 tries span vs sentence masks, and the mask ratio. The first recipe used a **25%** contiguous span. Details: [JEPA.md](JEPA.md).
 - **Why:** Those knobs were starting points, not tuned values.
-- **Test:** Screening on `data/` after E3. Each pretrain is ~2+ hours on the current chunk count, so run a small set, not a full grid.
+- **Test:** Screening on `data/` only if revisiting JEPA after E3 failure—not urgent. Each pretrain is ~2+ hours on the current chunk count, so run a small set, not a full grid.
 - **Done when:** One mask setup and one anti-collapse setup are chosen for any later JEPA run.
 
 **Interleaved training: slices, then JEPA, then pair training**
@@ -281,7 +308,7 @@ Skip query-only strings (too short) and huge generic web crawls until chunking m
 - **What:** Split the data into slices. For each slice, run JEPA pretraining, then contrastive refinement (pair training), then move to the next slice. E2 did the opposite: ~37k JEPA steps on the whole `train_chunks.jsonl`, then ~29k pair-training steps at full strength.
 - **Why:** The goal is to build clearly defined topic directions from the start: notes on the same subject lining up along a shared direction, different subjects clearly apart. The hope is that the space is shaped as it grows, instead of trying to reshape it only at the end. Neither stage then drifts far before the other pulls it back. E2’s sequential recipe let full-strength pair training reshape everything after JEPA had finished.
 - **Risk:** Tug-of-war. With large blocks, each stage can partly undo the other. Smaller blocks are smoother. **Block size** (how much data sits in one slice) is a knob to note on every alternating run.
-- **Test:** After E3 and after the gentler hand-off screen, three runs on the same harness and `data/`:
+- **Test:** Low priority until some screening pretrain improves on E3 or post-FT beats E1. When that happens, three runs on the same harness and `data/`:
   1. **(a)** E2 as is: all JEPA, then all pair training.
   2. **(b)** Alternating blocks per slice: JEPA on the slice, then pair training on the matching pairs, then the next slice.
   3. **(c)** Combined loss every step: `loss = JEPA + w × contrastive`, with `w` starting low and rising over training. That is a smooth version of “meaning first.” LLM-JEPA combines losses this way ([https://arxiv.org/abs/2509.14252](https://arxiv.org/abs/2509.14252)).
@@ -359,8 +386,8 @@ E3’s harness score is the first accuracy read on the JEPA encoder alone.
 
 Do these in order. Stop a JEPA step only when its own “done when” says the encoder is not worth more GPU — then still finish the baseline items.
 
-1. Run **E3** and rank it with E1 and E2.
-2. Run the topic-direction checks on E3 (same-topic vs different-topic closeness, top-direction variance, effective rank, mean pairwise cosine).
+1. ~~Run **E3**~~ **Done** — **0.006**; topic-direction checks on `jepa/best` are optional forensics, not a gate.
+2. Run topic-direction checks on E3 only if diagnosing *why* pretrain collapsed for retrieval (optional).
 3. Make pretrain output folders unique so a second run cannot overwrite the first.
 4. Check the GPU is free before every long job.
 5. Implement checkpoint saving that blends Wikipedia checks with a small fixed BEIR sample.
@@ -384,7 +411,7 @@ Do these in order. Stop a JEPA step only when its own “done when” says the e
 | --- | --- |
 | E1 eval | `artifacts/phase1_1/conv-w-sw-eval.json` |
 | E2 eval | `artifacts/phase2/conv-w-sw/jepa-ft-eval.json` |
-| E3 eval (when run) | `artifacts/phase2/conv-w-sw/jepa-eval.json` |
+| E3 eval | `artifacts/phase2/conv-w-sw/jepa-eval.json` (accuracy **0.006**) |
 | Pretrain log | `artifacts/phase2/conv-w-sw/jepa/pretrain.log` |
 | Fine-tune log | `artifacts/phase2/conv-w-sw/jepa-ft/train.log` |
 | Train scripts | `scripts/train_phase2_jepa.sh`, `scripts/train_phase2_jepa_ft.sh` |

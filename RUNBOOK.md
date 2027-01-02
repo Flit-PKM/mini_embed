@@ -138,6 +138,23 @@ uv run python -m mini_embed smoke-pretrain --data data \
 
 Smoke needs `train_chunks.jsonl`; use a toy dir or backfill first.
 
+## Phase 2a screening (conv-w-sw on `data/`)
+
+One knob per run (ROADMAP §2a); combine winners via env vars between passes. Full checklist: [REPORT_PHASE2.md](REPORT_PHASE2.md#before-the-big-run).
+
+```bash
+./scripts/train_phase2_screen.sh smoke
+./scripts/train_phase2_screen.sh base lr-1e-4      # single Base entry
+./scripts/train_phase2_screen.sh base              # all Base entries
+WIN_LR=1e-4 ./scripts/train_phase2_screen.sh base temp-0.03
+./scripts/train_phase2_screen.sh jepa anti-vicreg-accum4
+./scripts/train_phase2_screen.sh jepa --phase knobs
+./scripts/train_phase2_screen.sh eval
+./scripts/train_phase2_screen.sh rank
+```
+
+Artifacts: `artifacts/phase2/conv-w-sw/screen/{base,jepa}/<id>/`. Reference **E1** `artifacts/phase1_1/conv-w-sw` (0.469). Env: `FORCE=1`, `SKIP_GPU_CHECK=1`, `VAL_BEIR_BLEND=0.25`, `MERGE_INIT=…/best` for merge entries. Broader JEPA chunks: `uv run python -m mini_embed backfill-train-chunks-broad --data data`.
+
 ## Train — linear-w-sw learning-rate check (done)
 
 Same architecture as `linear-w-sw`. Tried `1e-4` and `6e-4` vs the Phase 1.1 `3e-4` baseline. Neither beat baseline or **conv-w-sw**; linear dropped from Phase 2. Results: [REPORT_PHASE1.md](REPORT_PHASE1.md#learning-rate-check-for-linear-w-sw).
@@ -147,7 +164,26 @@ Same architecture as `linear-w-sw`. Tried `1e-4` and `6e-4` vs the Phase 1.1 `3e
 ./scripts/eval_linear_w_sw_lr_check.sh
 ```
 
-## Train — Scale ([SCALE.md](SCALE.md))
+## Prod scale (~4M pairs @256)
+
+For a **production** embedder while research is paused. Not comparable to E1 **0.469** on the `data/` @128 harness ([ROADMAP.md](ROADMAP.md) §Scale).
+
+```bash
+./scripts/prepare_data_scale.sh          # writes data/scale (long; HF + RAM)
+./scripts/train_prod_scale_conv_w_sw.sh  # conv-w-sw, batch 64, lr 1e-4, temp 0.05, 2 epochs
+# After Ctrl+C: RESUME=1 ./scripts/train_prod_scale_conv_w_sw.sh
+# Needs last/ + train_state.pt (written every 50 steps and on interrupt).
+
+uv run python -m mini_embed eval --ckpt artifacts/prod/conv-w-sw-scale/best --data data/scale \
+  --device cpu --beir scifact,nfcorpus --out artifacts/prod/conv-w-sw-scale-eval.json
+uv run python -m mini_embed export --from artifacts/prod/conv-w-sw-scale/best \
+  --to dist/flit-embed-v3 --model-id flit-embed-v3 --model-version 3
+# writes dist/flit-embed-v3/README.md (usage + model details)
+```
+
+Caps: `SCALE_PAIR_CAPS` in `src/mini_embed/data.py` (wiki 1M, GooAQ 2M, …). MS MARCO uses v1.1 until a v2.1 loader lands.
+
+## Train — Scale legacy ([SCALE.md](SCALE.md))
 
 **After Phase 2 lock** only. Copy flags from the winning `artifacts/phase1_1/<id>/best/config.json` onto `--data data/prod-len256` (see [SCALE.md](SCALE.md) example).
 
@@ -182,7 +218,9 @@ uv run python -m mini_embed export \
   --model-id flit-embed-v3 --model-version 3
 ```
 
-Deploy `dist/flit-embed-v3` as `./model` or set `FLIT_EMBED_MODEL_DIR`.
+Export writes a self-contained bundle: weights, tokenizer, inference runtime
+(`mini_embed/`, `embed.py`), `requirements.txt`, and `README.md`.
+Give that directory to the consuming app.
 
 ## Production CLI (notes + queries)
 
@@ -196,7 +234,7 @@ uv run python -m mini_embed index-note --json note.json
 uv run python -m mini_embed embed-query --text "find my note"
 ```
 
-Stdout is JSON (`chunks[]` with `ordinal`, `text`, `embedding`; queries return a single `embedding`).
+Stdout is JSON (`chunks[]` with `ordinal`, `text`, `start`, `end`, `embedding`; queries return a single `embedding`). `start`/`end` are 0-based exclusive-end character offsets into `title\n\nbody`.
 
 ## Infer (research checkpoints)
 

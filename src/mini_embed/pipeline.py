@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from mini_embed.bundle import public_model_id
-from mini_embed.chunking import chunk_note_texts
+from mini_embed.chunking import chunk_note_spans
 from mini_embed.infer import Embedder
 
 
@@ -28,21 +28,24 @@ def index_note(
     title: str,
     body: str,
 ) -> dict:
-    texts = chunk_note_texts(
+    spans = chunk_note_spans(
         title,
         body,
         embedder.tokenizer,
         max_len=embedder.max_len,
     )
-    if not texts:
+    if not spans:
         return {**_envelope(embedder, model_dir), "chunks": []}
+    texts = [span["text"] for span in spans]
     vectors = embedder.encode(texts, role=_doc_role(embedder))
     chunks = []
-    for ordinal, (text, vec) in enumerate(zip(texts, vectors, strict=True)):
+    for ordinal, (span, vec) in enumerate(zip(spans, vectors, strict=True)):
         chunks.append(
             {
                 "ordinal": ordinal,
-                "text": text,
+                "text": span["text"],
+                "start": span["start"],
+                "end": span["end"],
                 "embedding": [float(x) for x in vec.tolist()],
             }
         )

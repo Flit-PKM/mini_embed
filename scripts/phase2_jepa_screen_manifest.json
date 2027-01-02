@@ -1,0 +1,100 @@
+{
+  "entries": [
+    {
+      "id": "anti-default",
+      "phase": "knobs",
+      "mode": "pretrain",
+      "pretrain_args": ["--anti-collapse", "vicreg"]
+    },
+    {
+      "id": "anti-vicreg-accum4",
+      "phase": "knobs",
+      "mode": "pretrain",
+      "pretrain_args": ["--anti-collapse", "vicreg", "--grad-accum-steps", "4"]
+    },
+    {
+      "id": "anti-logdet-p64",
+      "phase": "knobs",
+      "mode": "pretrain",
+      "pretrain_args": ["--anti-collapse", "logdet", "--collapse-proj-dim", "64"]
+    },
+    {
+      "id": "anti-sigreg-p64",
+      "phase": "knobs",
+      "mode": "pretrain",
+      "pretrain_args": ["--anti-collapse", "sigreg", "--collapse-proj-dim", "64"]
+    },
+    {
+      "id": "mask-15",
+      "phase": "knobs",
+      "mode": "pretrain",
+      "pretrain_args": ["--mask-ratio", "0.15"]
+    },
+    {
+      "id": "mask-35",
+      "phase": "knobs",
+      "mode": "pretrain",
+      "pretrain_args": ["--mask-ratio", "0.35"]
+    },
+    {
+      "id": "mask-sentence",
+      "phase": "knobs",
+      "mode": "pretrain",
+      "pretrain_args": ["--mask-style", "sentence"]
+    },
+    {
+      "id": "pretrain-broad",
+      "phase": "knobs",
+      "mode": "pretrain",
+      "pretrain_args": ["--chunks", "data/train_chunks_broad.jsonl"]
+    },
+    {
+      "id": "handoff-lr1e4-2ep",
+      "phase": "handoff",
+      "mode": "pipeline",
+      "pretrain_from": "anti-vicreg-accum4",
+      "train_args": ["--lr", "1e-4", "--epochs", "2"]
+    },
+    {
+      "id": "handoff-lr1e4-1ep",
+      "phase": "handoff",
+      "mode": "pipeline",
+      "pretrain_from": "anti-vicreg-accum4",
+      "train_args": ["--lr", "1e-4", "--epochs", "1"]
+    },
+    {
+      "id": "handoff-freeze2-lr3e4",
+      "phase": "handoff",
+      "mode": "pipeline",
+      "pretrain_from": "anti-vicreg-accum4",
+      "train_args": ["--freeze-layers", "2", "--lr", "3e-4"]
+    },
+    {
+      "id": "interleave-a",
+      "phase": "interleave",
+      "mode": "sequential",
+      "topic_check": true
+    },
+    {
+      "id": "interleave-b-wiki",
+      "phase": "interleave",
+      "mode": "blocks",
+      "block_sources": ["wikipedia"],
+      "topic_check": true
+    },
+    {
+      "id": "interleave-c-warm4k",
+      "phase": "interleave",
+      "mode": "mix",
+      "mix_args": ["--contrastive-warmup-steps", "4000"],
+      "topic_check": true
+    },
+    {
+      "id": "interleave-c-warm12k",
+      "phase": "interleave",
+      "mode": "mix",
+      "mix_args": ["--contrastive-warmup-steps", "12000"],
+      "topic_check": true
+    }
+  ]
+}

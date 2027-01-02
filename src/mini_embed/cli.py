@@ -7,10 +7,18 @@ import sys
 from pathlib import Path
 
 from mini_embed.bundle import export_bundle, load_production_embedder
+from mini_embed.checkpoint import average_checkpoints
 from mini_embed.config import MAX_LEN, VOCAB_SIZE, ModelConfig
-from mini_embed.data import backfill_train_chunks, prepare_dataset, read_jsonl
+from mini_embed.data import (
+    backfill_train_chunks,
+    backfill_train_chunks_broad,
+    prepare_dataset,
+    prepare_scale,
+    read_jsonl,
+)
 from mini_embed.eval import run_eval, run_untrained_eval
 from mini_embed.infer import Embedder, Index
+from mini_embed.jepa_mix_train import train_jepa_mix
 from mini_embed.log import get_logger, setup_logging
 from mini_embed.pipeline import embed_query as pipeline_embed_query
 from mini_embed.pipeline import index_note as pipeline_index_note
@@ -22,7 +30,7 @@ from mini_embed.pretrain import (
     pretrain,
     smoke_pretrain,
 )
-from mini_embed.train import smoke_ternary, smoke_train, train
+from mini_embed.train import VAL_BEIR_BLEND_DEFAULT, smoke_ternary, smoke_train, train
 
 
 def _train_out(args: argparse.Namespace) -> Path:
@@ -46,6 +54,8 @@ def _default_log_file(args: argparse.Namespace) -> Path | None:
         return args.out.with_suffix(".log")
     if args.cmd == "index":
         return args.out / "index.log"
+    if args.cmd == "export":
+        return Path(str(args.to) + ".export.log")
     return None
 
 
@@ -132,6 +142,17 @@ def main(argv: list[str] | None = None) -> None:
     p_prep.add_argument("--vocab-size", type=int, default=VOCAB_SIZE)
     p_prep.add_argument("--max-len", type=int, default=MAX_LEN)
 
+    p_scale = sub.add_parser(
+        "prepare-scale",
+        help="~4M pairs @256 for prod scale train (ROADMAP §Scale)",
+        parents=[common],
+    )
+    p_scale.add_argument("--out", type=Path, default=Path("data/scale"))
+    p_scale.add_argument("--max-articles", type=int, default=400_000)
+    p_scale.add_argument("--tokenizer-samples", type=int, default=40_000)
+    p_scale.add_argument("--seed", type=int, default=42)
+    p_scale.add_argument("--vocab-size", type=int, default=VOCAB_SIZE)
+
     p_train = sub.add_parser("train", help="contrastive training", parents=[common])
     p_train.add_argument("--data", type=Path, default=Path("data"))
     p_train.add_argument("--out", type=Path, default=Path("artifacts/float"))
@@ -151,6 +172,42 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--queue-size", type=int, default=0)
     p_train.add_argument("--val-queries", type=int, default=512)
     p_train.add_argument("--extra-pairs", type=Path, default=None)
+    p_train.add_argument(
+        "--train-sources",
+        default=None,
+        help="comma-separated pair sources (wikipedia,gooaq,…)",
+    )
+    p_train.add_argument(
+        "--global-batch-size",
+        type=int,
+        default=None,
+        help="GradCache: full contrastive batch (multiple of --batch-size)",
+    )
+    p_train.add_argument(
+        "--cache-chunk-size",
+        type=int,
+        default=None,
+        help="GradCache micro-batch (defaults to --batch-size)",
+    )
+    p_train.add_argument("--freeze-layers", type=int, default=0)
+    p_train.add_argument("--freeze-until-step", type=int, default=None)
+    p_train.add_argument(
+        "--val-beir-blend",
+        type=float,
+        default=None,
+        help="blend wiki val with BEIR ndcg for best ckpt (0=wiki only)",
+    )
+    p_train.add_argument("--val-beir-max-queries", type=int, default=32)
+    p_train.add_argument(
+        "--save-step-checkpoints",
+        action="store_true",
+        help="keep step-N dirs for checkpoint soups",
+    )
+    p_train.add_argument(
+        "--resume",
+        action="store_true",
+        help="continue --out from last/ and train_state.pt",
+    )
 
     p_backfill = sub.add_parser(
         "backfill-train-chunks",
@@ -160,6 +217,17 @@ def main(argv: list[str] | None = None) -> None:
     p_backfill.add_argument("--data", type=Path, default=Path("data"))
     p_backfill.add_argument("--max-articles", type=int, default=None)
     p_backfill.add_argument("--max-len", type=int, default=None)
+
+    p_backfill_b = sub.add_parser(
+        "backfill-train-chunks-broad",
+        help="wiki + passage chunks from gooaq/msmarco for JEPA",
+        parents=[common],
+    )
+    p_backfill_b.add_argument("--data", type=Path, default=Path("data"))
+    p_backfill_b.add_argument("--sources", default="wiki,gooaq,msmarco")
+    p_backfill_b.add_argument("--out-name", default="train_chunks_broad.jsonl")
+    p_backfill_b.add_argument("--max-gooaq", type=int, default=50_000)
+    p_backfill_b.add_argument("--max-msmarco", type=int, default=50_000)
 
     p_pre = sub.add_parser("pretrain", help="JEPA self-supervised pretrain", parents=[common])
     p_pre.add_argument("--data", type=Path, default=Path("data"))
@@ -185,6 +253,48 @@ def main(argv: list[str] | None = None) -> None:
     p_pre.add_argument("--vicreg-var", type=float, default=DEFAULT_VICREG_VAR)
     p_pre.add_argument("--vicreg-cov", type=float, default=DEFAULT_VICREG_COV)
     p_pre.add_argument("--val-queries", type=int, default=512)
+    p_pre.add_argument("--chunks", type=Path, default=None, dest="chunks_path")
+    p_pre.add_argument("--grad-accum-steps", type=int, default=1)
+    p_pre.add_argument(
+        "--anti-collapse",
+        choices=["vicreg", "logdet", "sigreg", "barlow"],
+        default="vicreg",
+    )
+    p_pre.add_argument("--collapse-proj-dim", type=int, default=64)
+    p_pre.add_argument("--mask-style", choices=["span", "sentence"], default="span")
+    p_pre.add_argument("--val-beir-blend", type=float, default=0.0)
+    p_pre.add_argument("--val-beir-max-queries", type=int, default=32)
+
+    p_mix = sub.add_parser(
+        "train-jepa-mix",
+        help="combined JEPA + contrastive (interleave-c)",
+        parents=[common],
+    )
+    p_mix.add_argument("--data", type=Path, default=Path("data"))
+    p_mix.add_argument("--out", type=Path, default=Path("artifacts/phase2/conv-w-sw/jepa-mix"))
+    p_mix.add_argument("--init", type=Path, default=None)
+    _add_model_arch_args(p_mix)
+    p_mix.add_argument("--epochs", type=int, default=1)
+    p_mix.add_argument("--jepa-batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    p_mix.add_argument("--pair-batch-size", type=int, default=64)
+    p_mix.add_argument("--lr", type=float, default=3e-4)
+    p_mix.add_argument("--max-steps", type=int, default=None)
+    p_mix.add_argument("--eval-every", type=int, default=500)
+    p_mix.add_argument("--seed", type=int, default=42)
+    p_mix.add_argument("--device", default=None)
+    p_mix.add_argument("--temperature", type=float, default=0.05)
+    p_mix.add_argument("--mask-ratio", type=float, default=DEFAULT_MASK_RATIO)
+    p_mix.add_argument("--vicreg-weight", type=float, default=1.0)
+    p_mix.add_argument("--contrastive-weight-max", type=float, default=1.0)
+    p_mix.add_argument("--contrastive-warmup-steps", type=int, default=4000)
+    p_mix.add_argument("--chunks", type=Path, default=None, dest="chunks_path")
+    p_mix.add_argument("--train-sources", default=None)
+    p_mix.add_argument("--val-queries", type=int, default=512)
+    p_mix.add_argument("--val-beir-blend", type=float, default=0.0)
+
+    p_avg = sub.add_parser("average-ckpt", help="mean weights of checkpoints (soup)")
+    p_avg.add_argument("--from", dest="srcs", nargs="+", type=Path, required=True)
+    p_avg.add_argument("--to", type=Path, required=True)
 
     p_smoke_j = sub.add_parser(
         "smoke-pretrain",
@@ -310,6 +420,11 @@ def main(argv: list[str] | None = None) -> None:
     setup_logging(level=args.log_level, log_file=_default_log_file(args))
     log = get_logger("cli")
     log.info("command=%s", args.cmd)
+    flags = {
+        key: str(value) if isinstance(value, Path) else value
+        for key, value in vars(args).items()
+    }
+    log.info("flags %s", json.dumps(flags, default=str, sort_keys=True))
 
     try:
         _run(args, log)
@@ -324,6 +439,21 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def _run(args: argparse.Namespace, log) -> None:
+    if args.cmd == "prepare-scale":
+        manifest = prepare_scale(
+            out_dir=args.out,
+            max_articles=args.max_articles,
+            tokenizer_samples=args.tokenizer_samples,
+            seed=args.seed,
+            vocab_size=args.vocab_size,
+        )
+        print(json.dumps(manifest, indent=2))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        for handler in get_logger().handlers:
+            handler.flush()
+        os._exit(0)
+
     if args.cmd == "prepare":
         manifest = prepare_dataset(
             out_dir=args.out,
@@ -348,6 +478,21 @@ def _run(args: argparse.Namespace, log) -> None:
             args.data,
             max_articles=args.max_articles,
             max_len=args.max_len,
+        )
+        print(json.dumps(stats, indent=2))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        for handler in get_logger().handlers:
+            handler.flush()
+        os._exit(0)
+
+    if args.cmd == "backfill-train-chunks-broad":
+        stats = backfill_train_chunks_broad(
+            args.data,
+            sources=args.sources,
+            out_name=args.out_name,
+            max_gooaq=args.max_gooaq,
+            max_msmarco=args.max_msmarco,
         )
         print(json.dumps(stats, indent=2))
         sys.stdout.flush()
@@ -389,9 +534,50 @@ def _run(args: argparse.Namespace, log) -> None:
             vicreg_var=args.vicreg_var,
             vicreg_cov=args.vicreg_cov,
             val_queries=args.val_queries,
+            chunks_path=args.chunks_path,
+            grad_accum_steps=args.grad_accum_steps,
+            anti_collapse=args.anti_collapse,
+            collapse_proj_dim=args.collapse_proj_dim,
+            mask_style=args.mask_style,
+            val_beir_blend=args.val_beir_blend,
+            val_beir_max_queries=args.val_beir_max_queries,
         )
         log.info("saved pretrain checkpoint %s", path)
         print(f"saved {path}")
+        return
+
+    if args.cmd == "train-jepa-mix":
+        path = train_jepa_mix(
+            data_dir=args.data,
+            out_dir=args.out,
+            init=args.init,
+            cfg=_cfg_from_train_args(args),
+            sphere=not args.no_sphere,
+            epochs=args.epochs,
+            jepa_batch_size=args.jepa_batch_size,
+            pair_batch_size=args.pair_batch_size,
+            lr=args.lr,
+            max_steps=args.max_steps,
+            seed=args.seed,
+            eval_every=args.eval_every,
+            device=args.device,
+            temperature=args.temperature,
+            mask_ratio=args.mask_ratio,
+            vicreg_weight=args.vicreg_weight,
+            contrastive_weight_max=args.contrastive_weight_max,
+            contrastive_warmup_steps=args.contrastive_warmup_steps,
+            chunks_path=args.chunks_path,
+            train_sources=args.train_sources,
+            val_queries=args.val_queries,
+            val_beir_blend=args.val_beir_blend,
+        )
+        log.info("saved jepa-mix %s", path)
+        print(f"saved {path}")
+        return
+
+    if args.cmd == "average-ckpt":
+        out = average_checkpoints(args.srcs, args.to)
+        print(f"saved {out}")
         return
 
     if args.cmd == "smoke-train":
@@ -407,6 +593,7 @@ def _run(args: argparse.Namespace, log) -> None:
                 device=args.device,
                 steps=args.steps,
                 queue_size=args.queue_size,
+                batch_size=args.batch_size,
             )
         print("smoke ok")
         return
@@ -433,6 +620,19 @@ def _run(args: argparse.Namespace, log) -> None:
             queue_size=args.queue_size,
             val_queries=args.val_queries,
             extra_pairs=args.extra_pairs,
+            train_sources=args.train_sources,
+            global_batch_size=args.global_batch_size,
+            cache_chunk_size=args.cache_chunk_size,
+            freeze_layers=args.freeze_layers,
+            freeze_until_step=args.freeze_until_step,
+            val_beir_blend=(
+                VAL_BEIR_BLEND_DEFAULT
+                if args.val_beir_blend is None
+                else args.val_beir_blend
+            ),
+            val_beir_max_queries=args.val_beir_max_queries,
+            save_step_checkpoints=args.save_step_checkpoints,
+            resume=args.resume,
         )
         log.info("saved checkpoint %s", path)
         print(f"saved {path}")

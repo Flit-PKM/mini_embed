@@ -57,6 +57,27 @@ def test_train_emits_step_logs(tmp_path: Path):
         handler.flush()
     text = log_file.read_text(encoding="utf-8")
     assert "start stage=float" in text
+    assert "train flags" in text
     assert "step=0" in text
     assert "val_recall@10=" in text
+    assert "saved checkpoint" in text
+    logging.getLogger("mini_embed").handlers.clear()
+
+
+def test_bm25_wikipedia_logs_query_progress(tmp_path: Path):
+    from mini_embed.eval import bm25_wikipedia
+
+    log_file = tmp_path / "bm25.log"
+    setup_logging(level="INFO", log_file=log_file)
+    chunks = [{"id": f"{i}:0", "text": f"topic {i} document"} for i in range(4)]
+    queries = [
+        {"query": "topic 0", "relevant_ids": ["0:0"], "kind": "title"},
+        {"query": "topic 1", "relevant_ids": ["1:0"], "kind": "title"},
+    ]
+    bm25_wikipedia(chunks, queries, k=2)
+    for handler in get_logger().handlers:
+        handler.flush()
+    text = log_file.read_text(encoding="utf-8")
+    assert "bm25 index build" in text
+    assert "bm25 wiki queries 2/2" in text
     logging.getLogger("mini_embed").handlers.clear()
