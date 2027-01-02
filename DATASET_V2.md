@@ -44,6 +44,10 @@ Human pairs already in the mix (MS MARCO, Natural Questions, GooAQ, StackExchang
 | **Quantised** | A compressed copy of a language model, small enough to run on a modest GPU. |
 | **Near-duplicate** | Text that is not byte-identical, but close enough that it would leak a test item into training. |
 | **Harness** | The fixed test setup: data folder, chunking, and the [accuracy formula](PHASES.md#accuracy-ranking). |
+| **Warm-up** | A first training round on easier or noisier data, before the clean search pairs. |
+| **Weak pair** | Two texts that usually belong together, without a human search label (title with body, question with answer). |
+| **GradCache** | A way to train with a large contrastive batch by splitting it into small GPU chunks, while the loss still sees the whole batch. |
+| **Negative queue** | A store of recent passage fingerprints used as extra wrong answers on later steps. |
 
 ---
 
@@ -301,6 +305,7 @@ accuracy = (2×SciFact + 2×NFCorpus + title R@10 + rare R@10) / 6
 
 4. Put the new run next to the recorded scoreboard: **E1 0.469**, **E2 0.459**, **BM25 0.590** ([REPORT_PHASE2.md](REPORT_PHASE2.md)). Those three numbers were measured on the **previous** chunking. After PR #5 they are historical, not same-harness ranks. Re-run BM25 (and, if needed, an E1-style train) on the sentence-window harness before calling a winner. Same-harness or no rank.
 5. If the new data helps on that harness, scale the passage pool. If it does not, fix the mix or the filters before spending a larger generate.
+6. This first train is the **no warm-up** row. The E1 track below adds the other two rows. Do not compare a JEPA model trained on the old pairs with an E1 model trained on v2.
 
 **Outputs.**
 
@@ -310,6 +315,107 @@ accuracy = (2×SciFact + 2×NFCorpus + title R@10 + rare R@10) / 6
 **Done when.** One seed-42 eval JSON exists on the sentence-window harness, BM25 on that harness is on the same table, and I have written “scale” or “fix the data first.”
 
 **Look at by hand.** Spot-check 50 eval misses: Wikipedia rare-word misses and SciFact misses. Ask whether the train queries look like those eval queries.
+
+---
+
+## E1 track (no JEPA pretraining)
+
+E1 is the **conv-w-sw** model trained only on search pairs, starting from random weights. JEPA is a different first step: hide part of a chunk and guess its meaning. This section is the E1 path on Dataset v2. JEPA still uses the same unlabeled chunks as today ([JEPA.md](JEPA.md)).
+
+The fair comparison, once the code checklist is done, is three rows on the **same** v2 fine-tune pairs, same harness, same seed:
+
+| Row | Warm-up | Then |
+| --- | --- | --- |
+| **A** | JEPA on unlabeled chunks | Fine-tune on the clean v2 pairs |
+| **B** | Weak-pair contrastive warm-up | Fine-tune on the **same** clean v2 pairs |
+| **C** | None | Train only on the clean v2 pairs |
+
+Rank only retrains on Dataset v2. Both the E1 model and the JEPA model must be retrained on the new dataset.
+
+### E1.1 — Same new pairs, both models retrained
+
+**Purpose.** Make the scoreboard fair. A new pair set changes the lesson. An old E1 or E2 number cannot sit next to a v2 run.
+
+**Inputs.** `data/dataset_v2/pairs_train.jsonl` and `pairs_val.jsonl`. Sentence-window eval harness from PR #5. Seed 42. The usual accuracy formula.
+
+**What to do.**
+
+1. Finish steps 1–6 so the clean v2 pairs exist.
+2. Retrain **E1** (no JEPA) on those pairs.
+3. Retrain the **JEPA** path: pretrain on the existing unlabeled chunks, then `train --init` on the **same** v2 pairs.
+4. Eval both on CPU. Put BM25 on the same harness table.
+
+**Outputs.**
+
+- `artifacts/phase2/conv-w-sw/dataset-v2/e1/` and `*-eval.json`
+- `artifacts/phase2/conv-w-sw/dataset-v2/jepa/` and `jepa-ft/` with eval JSON
+- A table with rows A and C (B comes after the weak-pair build)
+
+**Done when.** E1 and JEPA+fine-tune both have seed-42 eval JSON on the v2 pairs and the sentence-window harness, and neither row is an old `data/` checkpoint.
+
+**Look at by hand.** Read 50 eval misses from each model. Note whether JEPA and E1 fail on the same queries.
+
+### E1.2 — Weak-pair warm-up, then the clean fine-tune
+
+**Purpose.** Give E1 a first round that plays the same role as JEPA pretraining: learn from a large, noisy pile of naturally paired text, then tighten on the clean v2 pairs. E5 trains this way: contrastive learning on weakly paired text, then optional fine-tune ([E5](https://arxiv.org/abs/2212.03533)).
+
+**Inputs.** Candidate sources below. The eval block list from step 1. Wikipedia `article_split`. The clean v2 pairs for the second round.
+
+This warm-up **may** use title↔body and question↔answer. Those pairs are too noisy for the **clean** fine-tune (see “Why I am replacing the old pairs”). They are allowed here because the second round is the clean set.
+
+**Candidate sources** (licences checked 2 January 2027; re-check on download day):
+
+| Weak pair | Candidate | What I would take | Licence (as checked) | Primary source |
+| --- | --- | --- | --- | --- |
+| Title ↔ body | `wikimedia/wikipedia` `20231101.en` | Train-split articles only: title as query, body (or first chunk) as positive | CC-BY-SA-3.0 and GFDL | [Hub](https://huggingface.co/datasets/wikimedia/wikipedia) |
+| Question ↔ top answer | `HuggingFaceH4/stack-exchange-preferences` | Question text ↔ highest-scoring answer; keep question ids | CC-BY-SA-4.0, Stack Exchange attribution rules | [Hub](https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences) |
+| Question ↔ top answer (backup) | `flax-sentence-embeddings/stackexchange_titlebody_best_voted_answer_jsonl` | `title_body` ↔ `upvoted_answer` | Hub tag **cc-by-nc-sa-4.0**; card also points at the Stack Exchange dump (CC-BY-SA-4.0). Treat as research-only until that conflict is resolved. Viewer/scripts may fail on current `datasets`. Prefer the H4 set. | [Hub](https://huggingface.co/datasets/flax-sentence-embeddings/stackexchange_titlebody_best_voted_answer_jsonl), [dump](https://archive.org/details/stackexchange) |
+| Post ↔ first reply | `OpenAssistant/oasst1` | English prompter message ↔ first assistant reply in the same tree | Apache-2.0 | [Hub](https://huggingface.co/datasets/OpenAssistant/oasst1) |
+
+Skip Reddit dumps with no clear licence. Skip SciFact, NFCorpus, FiQA, and any other BEIR eval text. Skip Wikipedia val/test articles.
+
+**What to do.**
+
+1. Build `data/dataset_v2/weak_pairs.jsonl`. Each row: `query`, `positive`, `source`, `group_id`, `doc_id`. Chunk long positives with the shared sentence-window chunker.
+2. Run the same exact and near-duplicate leak check as step 1.
+3. Optional light filter: drop empty sides and exact duplicate pairs. Do **not** run the LLM query generator on this pile.
+4. Read 50 random weak pairs. They should look naturally paired, even if noisy.
+5. Warm-up train **conv-w-sw** from random weights on `weak_pairs.jsonl`. Same seed 42. Write to `artifacts/phase2/conv-w-sw/dataset-v2/weak-warmup/`.
+6. Fine-tune that checkpoint on the **same** clean v2 pairs used by rows A and C (`train --init`).
+7. Eval on CPU. This is row **B**.
+
+**Outputs.**
+
+- `data/dataset_v2/weak_pairs.jsonl`
+- `data/dataset_v2/weak_pair_stats.json` — counts per source, leak drops
+- Warm-up and fine-tune checkpoints plus `*-eval.json` for row B
+
+**Done when.** Weak pairs exist with `group_id`, the leak check has run, row B has a seed-42 eval JSON, and rows A, B, and C sit on one same-harness table.
+
+**Look at by hand.** Read 50 weak pairs and 50 fine-tune misses for row B. If the warm-up pairs are copies of eval text, stop and rebuild.
+
+### E1.3 — More negatives per step
+
+**Purpose.** Without a warm-up, each contrastive step needs more wrong answers. A larger batch, or a queue of recent passages, makes the task harder. This matters most for row C, and still helps A and B.
+
+**Inputs.** GradCache and `NegQueue` already in [`train.py`](src/mini_embed/train.py). CLI: `--global-batch-size` (GradCache) and `--queue-size` (default **0**, so the queue is off until I turn it on).
+
+**What to do.**
+
+1. On the no-warm-up row first, screen a larger GradCache batch against batch 64. Starting point: global batch 256 or 512, micro-batch still fitting 8 GB. **Measure in the pilot** (memory and step time). Do not quote a speed I have not run.
+2. Separately, turn the queue on with `--queue-size` greater than 0. Starting point: a few thousand. Phase 1 `float-queue` scored **0.308** on the **old** harness and was dropped ([REPORT_PHASE1.md](REPORT_PHASE1.md)). That is a warning, not a v2 result. Re-screen on v2 after group masking exists.
+3. Today GradCache and the queue do **not** run together: the trainer enqueues only when GradCache is off. Pick one for the first screen, or add the missing join later.
+4. **Queued negatives also need group / same-document masking.** `NegQueue` stores passage fingerprints only. `info_nce` masks same-`pos_keys` items **inside the batch**, and does not mask queue columns. A queued chunk from the same article as the query would be treated as a wrong answer. Store `group_id` (and `pos_keys`) with each queued vector, and skip those queue slots in the loss.
+5. Use the winning negative setup on rows A, B, and C so the warm-up comparison stays fair.
+
+**Outputs.**
+
+- Screening notes: batch size, queue size, GPU memory, step time (**measure in the pilot**)
+- The chosen flags written next to the A/B/C table
+
+**Done when.** Row C has been screened with more negatives, group masking covers both the batch and the queue, and A/B/C all use that same negative setup.
+
+**Look at by hand.** On 50 train steps’ worth of sampled rows, check that a query is never asked to treat another chunk of its own document as a negative, including queued ones.
 
 ---
 
@@ -331,7 +437,7 @@ Copy this into `data/dataset_v2/DATA_CARD.md` and point `manifest.json` at it.
 | --- | --- |
 | Sources | Each Hub id or URL, revision / dump date, and row counts |
 | Licences | The licence string **as read on download day**, plus attribution notes (Wikipedia, Stack Exchange) |
-| Counts | Passages, raw queries, cleaned queries, round-trip keeps per style, mined pairs, train / val rows |
+| Counts | Passages, raw queries, cleaned queries, round-trip keeps per style, mined pairs, train / val rows, weak-pair rows per source |
 | Filters | Copy-span rule, language check, BM25 top-k, judge, 95% false-negative rule, eval block list |
 | Models | Query model, quantisation, judge model, revisions |
 | Hashes | SHA-256 of every JSONL and of `manifest.json`, same idea as today’s `prepare` manifest |
@@ -353,6 +459,10 @@ This pull request is documentation only. The build needs:
 5. Manifest fields listed in the data card.
 6. A leak check against BEIR eval corpora (exact + near-duplicate).
 7. After PR #5: call the shared sentence-window chunker; do not add a second splitter.
+8. Weak-pair prep command writing `data/dataset_v2/weak_pairs.jsonl` (title↔body, question↔top answer, post↔first reply), with the same leak check and `group_id`.
+9. `NegQueue`: store `group_id` / `pos_keys` with each queued fingerprint; mask same-group queue slots in `info_nce`. Today the queue stores vectors only, and masking stops at the current batch.
+10. Optional later: let GradCache and `--queue-size` run together. Today the queue is skipped whenever GradCache is on.
+11. Train scripts for the three-way table: JEPA warm-up + v2 fine-tune, weak-pair warm-up + v2 fine-tune, no warm-up. Same pairs, seed, and harness.
 
 ---
 
@@ -368,7 +478,7 @@ This pull request is documentation only. The build needs:
 
 ## Manual inspection protocol
 
-At **each** of steps 1–5, sample **50 random rows** from that step’s main output. Read them in a text editor. Write three lines in the lab book: what looked right, what looked wrong, and whether the step may proceed. If more than a handful of the 50 are bad, fix the prompt or the filter and sample 50 again. Do not skip this because a keep-rate “looks fine.”
+At **each** of steps 1–5, and on `weak_pairs.jsonl`, sample **50 random rows** from that step’s main output. Read them in a text editor. Write three lines in the lab book: what looked right, what looked wrong, and whether the step may proceed. If more than a handful of the 50 are bad, fix the prompt or the filter and sample 50 again. Do not skip this because a keep-rate “looks fine.”
 
 ---
 
@@ -378,6 +488,10 @@ At **each** of steps 1–5, sample **50 random rows** from that step’s main ou
 - NV-Retriever (positive-aware hard-negative mining) — https://arxiv.org/abs/2407.15831
 - Margin-MSE — https://arxiv.org/abs/2010.02666
 - GPL — https://arxiv.org/abs/2112.07577
+- E5 (weakly-supervised contrastive pre-training) — https://arxiv.org/abs/2212.03533
+- GradCache — https://arxiv.org/abs/2101.06983
+- OpenAssistant OASST1 — https://huggingface.co/datasets/OpenAssistant/oasst1
+- H4 Stack Exchange preferences — https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences
 - MS MARCO terms — https://microsoft.github.io/msmarco/Notice.html
 - Natural Questions — https://github.com/google-research-datasets/natural-questions
 - GooAQ — https://github.com/allenai/gooaq
@@ -388,4 +502,4 @@ At **each** of steps 1–5, sample **50 random rows** from that step’s main ou
 - Llama 3.2 licence — https://www.llama.com/llama3_2/license/
 - Sentence-window chunking PR — https://github.com/Flit-PKM/mini_embed/pull/5
 - Pair builders — [`src/mini_embed/data.py`](src/mini_embed/data.py)
-- In-batch mask — [`src/mini_embed/train.py`](src/mini_embed/train.py)
+- In-batch mask, GradCache, and `NegQueue` — [`src/mini_embed/train.py`](src/mini_embed/train.py)
