@@ -13,10 +13,9 @@ from pathlib import Path
 from datasets import load_dataset
 
 from mini_embed.chunking import (
-    CHUNK_POLICY,
-    NOTE_CHUNK_OVERLAP,
     chunk_note_texts,
     chunk_passage_texts,
+    chunk_settings,
     compose_note_text,
     first_sentence,
 )
@@ -185,18 +184,19 @@ def chunks_by_article(chunks: list[dict]) -> dict[str, list[dict]]:
 def expand_chunked_positives(
     rows: list[dict], tokenizer: ByteBPE, max_len: int
 ) -> list[dict]:
-    """One pair per structural passage chunk when the positive exceeds max_len tokens."""
+    """One pair per passage chunk from the shared chunker (same rules as serving)."""
     expanded: list[dict] = []
     for row in rows:
         positive = (row.get("positive") or "").strip()
-        if not positive or len(tokenizer.encode(positive)) <= max_len:
+        if not positive:
             expanded.append(row)
             continue
-        pieces = chunk_passage_texts(
-            positive, tokenizer, max_len=max_len, overlap=NOTE_CHUNK_OVERLAP
-        )
+        pieces = chunk_passage_texts(positive, tokenizer, max_len=max_len)
         if not pieces:
             expanded.append(row)
+            continue
+        if len(pieces) == 1:
+            expanded.append({**row, "positive": pieces[0]})
             continue
         for piece in pieces:
             expanded.append({**row, "positive": piece})
@@ -225,14 +225,25 @@ def _load(name: str, config: str | None = None, split: str | None = None):
 
 _WIKI_TOKENIZER: ByteBPE | None = None
 _WIKI_MAX_LEN = MAX_LEN
+_WIKI_CHUNK_POLICY: str | None = None
+_WIKI_WINDOW_RADIUS: int | None = None
+_WIKI_OVERLAP: int | None = None
 
 
 def _init_wiki_worker(
-    merges: list[tuple[int, int]], vocab_size: int, max_len: int = MAX_LEN
+    merges: list[tuple[int, int]],
+    vocab_size: int,
+    max_len: int = MAX_LEN,
+    policy: str | None = None,
+    window_radius: int | None = None,
+    overlap: int | None = None,
 ) -> None:
-    global _WIKI_TOKENIZER, _WIKI_MAX_LEN
+    global _WIKI_TOKENIZER, _WIKI_MAX_LEN, _WIKI_CHUNK_POLICY, _WIKI_WINDOW_RADIUS, _WIKI_OVERLAP
     _WIKI_TOKENIZER = ByteBPE(merges, vocab_size=vocab_size)
     _WIKI_MAX_LEN = max_len
+    _WIKI_CHUNK_POLICY = policy
+    _WIKI_WINDOW_RADIUS = window_radius
+    _WIKI_OVERLAP = overlap
 
 
 def _article_pairs_and_chunks(
@@ -244,9 +255,7 @@ def _article_pairs_and_chunks(
         return None
     article_id = str(row.get("id") or title)
     split = article_split(article_id)
-    chunk_texts = chunk_note_texts(
-        title, text, tokenizer, max_len=max_len, overlap=NOTE_CHUNK_OVERLAP
-    )
+    chunk_texts = chunk_note_texts(title, text, tokenizer, max_len=max_len)
     if not chunk_texts:
         return None
     lead = chunk_texts[0]
@@ -304,6 +313,11 @@ def _article_pairs_and_chunks(
 def _wiki_worker_article(row: dict) -> tuple[str, list[dict], list[dict]] | None:
     if _WIKI_TOKENIZER is None:
         raise RuntimeError("wikipedia worker tokenizer is not initialized")
+    from mini_embed.chunking import configure_chunking
+
+    configure_chunking(
+        policy=_WIKI_CHUNK_POLICY, window_radius=_WIKI_WINDOW_RADIUS, overlap=_WIKI_OVERLAP
+    )
     return _article_pairs_and_chunks(_WIKI_TOKENIZER, row, max_len=_WIKI_MAX_LEN)
 
 
@@ -334,7 +348,14 @@ def wikipedia_pairs_and_chunks(
         with ProcessPoolExecutor(
             max_workers=workers,
             initializer=_init_wiki_worker,
-            initargs=(tokenizer.merges, tokenizer.vocab_size, max_len),
+            initargs=(
+                tokenizer.merges,
+                tokenizer.vocab_size,
+                max_len,
+                chunk_settings()["chunk_policy"],
+                chunk_settings()["window_radius"],
+                chunk_settings()["chunk_overlap"],
+            ),
         ) as pool:
             records = pool.map(_wiki_worker_article, rows, chunksize=32)
             done = 0
@@ -662,7 +683,7 @@ def _passage_chunks_from_text(
     text = (text or "").strip()
     if len(text) < 80:
         return []
-    chunk_texts = chunk_passage_texts(text, tokenizer, max_len=max_len, overlap=NOTE_CHUNK_OVERLAP)
+    chunk_texts = chunk_passage_texts(text, tokenizer, max_len=max_len)
     out: list[dict] = []
     for i, chunk_text in enumerate(chunk_texts):
         out.append(
@@ -919,8 +940,7 @@ def prepare_dataset(
         "rare_pairs": rare_pairs,
         "vocab_size": vocab_size,
         "max_len": max_len,
-        "chunk_policy": CHUNK_POLICY,
-        "chunk_overlap": NOTE_CHUNK_OVERLAP,
+        **chunk_settings(),
         "wiki_sample_rule": WIKI_SAMPLE_RULE,
         "pair_caps": caps,
         "datasets": DATASETS,

@@ -8,6 +8,12 @@ from pathlib import Path
 
 from mini_embed.bundle import export_bundle, load_production_embedder
 from mini_embed.checkpoint import average_checkpoints
+from mini_embed.chunking import (
+    CHUNK_POLICIES,
+    POOL_SCORES,
+    WINDOW_RADIUS,
+    configure_chunking,
+)
 from mini_embed.config import MAX_LEN, VOCAB_SIZE, ModelConfig
 from mini_embed.data import (
     backfill_train_chunks,
@@ -62,6 +68,30 @@ def _default_log_file(args: argparse.Namespace) -> Path | None:
 def _parse_dims(raw: str) -> list[int] | None:
     dims = [int(part) for part in raw.split(",") if part.strip()]
     return dims or None
+
+
+def _add_chunk_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--chunk-policy",
+        choices=list(CHUNK_POLICIES),
+        default=None,
+        help="sentence_window (default) or structural",
+    )
+    p.add_argument(
+        "--window-radius",
+        type=int,
+        default=None,
+        help=f"sentence_window neighbour radius (default {WINDOW_RADIUS})",
+    )
+
+
+def _apply_chunk_args(args: argparse.Namespace) -> None:
+    if getattr(args, "chunk_policy", None) is None and getattr(args, "window_radius", None) is None:
+        return
+    configure_chunking(
+        policy=getattr(args, "chunk_policy", None),
+        window_radius=getattr(args, "window_radius", None),
+    )
 
 
 def _add_model_arch_args(p: argparse.ArgumentParser) -> None:
@@ -141,6 +171,7 @@ def main(argv: list[str] | None = None) -> None:
     p_prep.add_argument("--rare-pairs", action=argparse.BooleanOptionalAction, default=True)
     p_prep.add_argument("--vocab-size", type=int, default=VOCAB_SIZE)
     p_prep.add_argument("--max-len", type=int, default=MAX_LEN)
+    _add_chunk_args(p_prep)
 
     p_scale = sub.add_parser(
         "prepare-scale",
@@ -152,6 +183,7 @@ def main(argv: list[str] | None = None) -> None:
     p_scale.add_argument("--tokenizer-samples", type=int, default=40_000)
     p_scale.add_argument("--seed", type=int, default=42)
     p_scale.add_argument("--vocab-size", type=int, default=VOCAB_SIZE)
+    _add_chunk_args(p_scale)
 
     p_train = sub.add_parser("train", help="contrastive training", parents=[common])
     p_train.add_argument("--data", type=Path, default=Path("data"))
@@ -217,6 +249,7 @@ def main(argv: list[str] | None = None) -> None:
     p_backfill.add_argument("--data", type=Path, default=Path("data"))
     p_backfill.add_argument("--max-articles", type=int, default=None)
     p_backfill.add_argument("--max-len", type=int, default=None)
+    _add_chunk_args(p_backfill)
 
     p_backfill_b = sub.add_parser(
         "backfill-train-chunks-broad",
@@ -228,6 +261,7 @@ def main(argv: list[str] | None = None) -> None:
     p_backfill_b.add_argument("--out-name", default="train_chunks_broad.jsonl")
     p_backfill_b.add_argument("--max-gooaq", type=int, default=50_000)
     p_backfill_b.add_argument("--max-msmarco", type=int, default=50_000)
+    _add_chunk_args(p_backfill_b)
 
     p_pre = sub.add_parser("pretrain", help="JEPA self-supervised pretrain", parents=[common])
     p_pre.add_argument("--data", type=Path, default=Path("data"))
@@ -347,6 +381,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     p_eval.add_argument("--index-dtype", choices=["float32", "int8", "binary"], default="float32")
     p_eval.add_argument("--article-pool", action="store_true")
+    p_eval.add_argument("--pool-score", choices=list(POOL_SCORES), default=None)
+    _add_chunk_args(p_eval)
     p_eval.add_argument("--sparse-weight", type=float, default=0.0)
     p_eval.add_argument("--binary-rescore", action="store_true")
     p_eval.add_argument("--dims", default="", help="comma-separated Matryoshka prefix dims")
@@ -361,6 +397,7 @@ def main(argv: list[str] | None = None) -> None:
     p_index.add_argument("--out", type=Path, required=True)
     p_index.add_argument("--index-dtype", choices=["float32", "int8", "binary"], default="float32")
     p_index.add_argument("--article-pool", action="store_true")
+    p_index.add_argument("--pool-score", choices=list(POOL_SCORES), default="max")
     p_index.add_argument("--sparse-weight", type=float, default=0.0)
     p_index.add_argument("--binary-rescore", action="store_true")
 
@@ -408,6 +445,7 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help='note as JSON file with "title" and "body"',
     )
+    _add_chunk_args(p_inote)
 
     p_eq = sub.add_parser(
         "embed-query",
@@ -439,6 +477,15 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def _run(args: argparse.Namespace, log) -> None:
+    if args.cmd in {
+        "prepare",
+        "prepare-scale",
+        "backfill-train-chunks",
+        "backfill-train-chunks-broad",
+        "index-note",
+    }:
+        _apply_chunk_args(args)
+
     if args.cmd == "prepare-scale":
         manifest = prepare_scale(
             out_dir=args.out,
@@ -643,9 +690,12 @@ def _run(args: argparse.Namespace, log) -> None:
         eval_kwargs = {
             "index_dtype": args.index_dtype,
             "article_pool": args.article_pool,
+            "pool_score": args.pool_score,
             "sparse_weight": args.sparse_weight,
             "binary_rescore": args.binary_rescore,
             "dims": _parse_dims(args.dims),
+            "chunk_policy": args.chunk_policy,
+            "window_radius": args.window_radius,
         }
         if args.untrained:
             report = run_untrained_eval(
@@ -687,6 +737,7 @@ def _run(args: argparse.Namespace, log) -> None:
             chunks,
             index_dtype=args.index_dtype,
             article_pool=args.article_pool,
+            pool_score=args.pool_score,
             sparse_weight=args.sparse_weight,
             binary_rescore=args.binary_rescore,
         )

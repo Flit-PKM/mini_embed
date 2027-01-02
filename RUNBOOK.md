@@ -114,7 +114,7 @@ uv run python scripts/accuracy_from_eval.py --same-harness-only artifacts/phase1
 
 ## Data — train chunks for JEPA
 
-`prepare` writes `train_chunks.jsonl` (Wikipedia **train** split, same structural chunking as `index-note` and chunked BEIR eval; see [CHUNKING.md](CHUNKING.md)). After re-prepare, delete stale `data/*/eval_tokens/` and `data/bm25_beir_*.json` so eval rebuilds chunk caches. Existing `data/` dirs:
+`prepare` writes `train_chunks.jsonl` (Wikipedia **train** split, same sentence-window chunking as `index-note` and chunked BEIR eval; see [CHUNKING.md](CHUNKING.md)). After re-prepare, delete stale `data/*/eval_tokens/` and `data/bm25_beir_*.json` so eval rebuilds chunk caches. Existing `data/` dirs were built with structural chunks, so re-prepare before new training:
 
 ```bash
 uv run python -m mini_embed backfill-train-chunks --data data
@@ -224,7 +224,7 @@ Give that directory to the consuming app.
 
 ## Production CLI (notes + queries)
 
-Chunking: `title` + `\n\n` + `body`, then token windows (`max_len` from bundle, overlap 32). Cosine-ready L2-normalized dense vectors.
+Chunking: `title` + `\n\n` + `body`, then sentence windows (`max_len` from bundle, neighbour radius 1). Cosine-ready L2-normalized dense vectors.
 
 ```bash
 export FLIT_EMBED_MODEL_DIR=/path/to/flit-embed-v3
@@ -234,7 +234,7 @@ uv run python -m mini_embed index-note --json note.json
 uv run python -m mini_embed embed-query --text "find my note"
 ```
 
-Stdout is JSON (`chunks[]` with `ordinal`, `text`, `start`, `end`, `embedding`; queries return a single `embedding`). `start`/`end` are 0-based exclusive-end character offsets into `title\n\nbody`.
+Stdout is JSON (`chunks[]` with `ordinal`, `text`, `start`, `end`, `centre_start`, `centre_end`, `embedding`; queries return a single `embedding`). `start`/`end` are 0-based exclusive-end character offsets into `title\n\nbody` for the window; `centre_start`/`centre_end` mark the centre sentence.
 
 ## Infer (research checkpoints)
 

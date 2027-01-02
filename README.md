@@ -16,7 +16,7 @@ I am not collecting random ablations. I am trying to **earn** a single encoder d
 
 - **Same harness or no rank.** Phase 1 lives on `data/` with 128-token chunks. Scale retrains on longer chunks in [SCALE.md](SCALE.md)—that is deployment sizing, not a beauty contest against Phase 1 rows.
 - **Accuracy first.** I define one composite score in [PHASES.md](PHASES.md); encode milliseconds and megabytes are noted beside runs but do not decide the winner.
-- **Serving matches training.** One structural chunk policy for `index-note`, dataprep, and eval ([CHUNKING.md](CHUNKING.md)).
+- **Serving matches training.** One sentence-window chunk policy for `index-note`, dataprep, and eval ([CHUNKING.md](CHUNKING.md)).
 
 ---
 
