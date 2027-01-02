@@ -56,7 +56,7 @@ uv run python -m mini_embed train --stage float --data data --seed 42 --epochs 2
   --optimizer adamw --weight-decay 0.01 --out artifacts/float
 ```
 
-Pair training treats the other passages in the batch as wrong answers, except passages that share a **group id** with the query’s positive. Wikipedia rows use `article`. Later rows can set `group` (or `group_id`). If neither is present, the group is a hash of the positive text, so identical positives still match. `--queue-size` defaults to **0**. If you turn the queue on, a queued passage from the same group is also skipped. GradCache (`--global-batch-size`) still does not use the queue.
+Pair training treats the other passages in the batch as wrong answers, except passages that share a **group id** with the query’s positive. Wikipedia rows use `article`. Later rows can set `group` (or `group_id`). If neither is present, the group is a hash of the positive text, so identical positives still match. `--queue-size` defaults to **0**. If you turn the queue on, a queued passage from the same group is also skipped. GradCache (`--global-batch-size`) uses the same loss, including the queue and group masking, while encoding the large batch in smaller chunks.
 
 ### Measured grid (historical)
 

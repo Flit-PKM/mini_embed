@@ -201,7 +201,7 @@ Nothing in serving (index format, hybrid search, faster lookup) has to be in pla
 
 **GradCache: large contrastive batch that still fits in memory**
 
-- **What:** **GradCache** ([https://arxiv.org/abs/2101.06983](https://arxiv.org/abs/2101.06983)) splits a large batch (for example 512) into small chunks that fit in 8 GB of GPU memory, while still computing the pair-training loss over the whole batch.
+- **What:** **GradCache** ([https://arxiv.org/abs/2101.06983](https://arxiv.org/abs/2101.06983)) splits a large batch (for example 512) into small chunks that fit in 8 GB of GPU memory, while still computing the pair-training loss over the whole batch. That loss can also include the negative queue. Same-group passages are masked in both the batch and the queue.
 - **Why:** In contrastive training every other item in the batch acts as a wrong answer, so batch size sets how hard the task is. Passages from the same group (same article, or the same positive text when no id is present) are not treated as wrong answers. Today pair training uses batch 64. A larger batch gives more wrong answers per step, without needing a bigger GPU.
 - **Test:** Needs code. Screen on `data/`: current batch 64 vs a large GradCache batch. Same harness eval.
 - **Done when:** GradCache is implemented, the screening comparison is run, and the better batch size is chosen for 2b.

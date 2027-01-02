@@ -229,23 +229,27 @@ def info_nce(
     return torch.nn.functional.cross_entropy(logits, labels)
 
 
-def _nce_logits_masked(
-    q: torch.Tensor,
-    d: torch.Tensor,
-    temperature: float,
-    pos_keys: torch.Tensor,
-    q_offset: int,
-) -> torch.Tensor:
-    logits = q @ d.T / temperature
-    if pos_keys is not None:
-        batch = q.size(0)
-        global_b = d.size(0)
-        gi = torch.arange(q_offset, q_offset + batch, device=q.device)
-        gj = torch.arange(global_b, device=q.device)
-        same = pos_keys[gi[:, None]] == pos_keys[gj[None, :]]
-        diag = gi[:, None] == gj[None, :]
-        logits = logits.masked_fill(same & ~diag, torch.finfo(logits.dtype).min)
-    return logits
+def _model_amp_enabled(model: torch.nn.Module) -> bool:
+    try:
+        return next(model.parameters()).is_cuda
+    except StopIteration:
+        return False
+
+
+def _encode_pair_micro(
+    model: SphereEncoder | DualEncoder, micro: tuple[torch.Tensor, ...]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    q_ids, q_mask, d_ids, d_mask, _ = micro
+    q = model(q_ids, q_mask, role="query")
+    d = model(d_ids, d_mask, role="doc")
+    return q, d
+
+
+def _backward_loss(loss: torch.Tensor, scaler: torch.amp.GradScaler | None) -> None:
+    if scaler is None:
+        loss.backward()
+    else:
+        scaler.scale(loss).backward()
 
 
 def gradcache_nce_step(
@@ -255,52 +259,51 @@ def gradcache_nce_step(
     pos_keys: torch.Tensor,
     nce_fn,
     cfg: ModelConfig,
-) -> torch.Tensor:
-    """InfoNCE over a global batch split into micro-batches (GradCache)."""
+    queue: torch.Tensor | None = None,
+    queue_keys: torch.Tensor | None = None,
+    scaler: torch.amp.GradScaler | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """GradCache InfoNCE (Gao et al.): cache embeddings, backward the full loss, replay.
+
+    Returns the detached loss and the concatenated document embeddings for the queue.
+    Parameter gradients are filled in by this call; do not backward the returned loss.
+    """
     if cfg.sparse:
         raise NotImplementedError("GradCache with --sparse is not supported yet")
-    if len(micro_batches) == 1:
-        q_ids, q_mask, d_ids, d_mask, _pk = micro_batches[0]
-        q = model(q_ids, q_mask, role="query")
-        d = model(d_ids, d_mask, role="doc")
-        return nce_fn(q, d, temperature, None, pos_keys)
+    if not micro_batches:
+        raise ValueError("GradCache needs at least one micro-batch")
 
+    amp = _model_amp_enabled(model)
+    rng_states: list[dict] = []
+    q_parts: list[torch.Tensor] = []
+    d_parts: list[torch.Tensor] = []
     with torch.no_grad():
-        d_parts = []
-        for _q_ids, _q_mask, d_ids, d_mask, _ in micro_batches:
-            d_parts.append(model(d_ids, d_mask, role="doc"))
-        d_full = torch.cat(d_parts, dim=0)
-        q_parts = []
-        for q_ids, q_mask, _d_ids, _d_mask, _ in micro_batches:
-            q_parts.append(model(q_ids, q_mask, role="query"))
-        q_full = torch.cat(q_parts, dim=0)
+        for micro in micro_batches:
+            rng_states.append(_rng_state())
+            with torch.amp.autocast("cuda", enabled=amp):
+                q, d = _encode_pair_micro(model, micro)
+            q_parts.append(q)
+            d_parts.append(d)
+    q_full = torch.cat(q_parts, dim=0).detach().requires_grad_(True)
+    d_full = torch.cat(d_parts, dim=0).detach().requires_grad_(True)
+    queue_const = None if queue is None else queue.detach()
+    loss = nce_fn(q_full, d_full, temperature, queue_const, pos_keys, queue_keys)
+    _backward_loss(loss, scaler)
+    q_grads = q_full.grad.detach()
+    d_grads = d_full.grad.detach()
 
-    loss_q = torch.zeros((), device=d_full.device)
-    loss_d = torch.zeros((), device=d_full.device)
     offset = 0
-    for q_ids, q_mask, _d_ids, _d_mask, _ in micro_batches:
-        b = q_ids.size(0)
-        q = model(q_ids, q_mask, role="query")
-        logits = _nce_logits_masked(q, d_full.detach(), temperature, pos_keys, offset)
-        labels = torch.arange(offset, offset + b, device=q.device)
-        loss_q = loss_q + torch.nn.functional.cross_entropy(logits, labels)
+    for micro, rng_state in zip(micro_batches, rng_states, strict=True):
+        _restore_rng(rng_state)
+        with torch.amp.autocast("cuda", enabled=amp):
+            q, d = _encode_pair_micro(model, micro)
+        b = q.size(0)
+        surrogate = (q.float() * q_grads[offset : offset + b].float()).sum() + (
+            d.float() * d_grads[offset : offset + b].float()
+        ).sum()
+        surrogate.backward()
         offset += b
-    offset = 0
-    for _q_ids, _q_mask, d_ids, d_mask, _ in micro_batches:
-        b = d_ids.size(0)
-        d = model(d_ids, d_mask, role="doc")
-        logits = (q_full.detach() @ d.T / temperature)[offset : offset + b]
-        if pos_keys is not None:
-            sub = pos_keys[offset : offset + b]
-            same = sub[:, None] == sub[None, :]
-            eye = torch.eye(b, dtype=torch.bool, device=d.device)
-            logits = logits.masked_fill(same & ~eye, torch.finfo(logits.dtype).min)
-        loss_d = loss_d + torch.nn.functional.cross_entropy(
-            logits, torch.arange(b, device=d.device)
-        )
-        offset += b
-    n_micro = len(micro_batches)
-    return (loss_q + loss_d) / (2 * n_micro)
+    return loss.detach(), torch.cat(d_parts, dim=0).detach()
 
 
 def matryoshka_nce(
@@ -932,13 +935,20 @@ def train(
                 micro_list = pending_micro[:per_step]
                 pending_micro = pending_micro[per_step:]
                 pos_keys = torch.cat([m[4] for m in micro_list], dim=0)
+                queued = queue.get()
+                queued_keys = queue.get_keys()
                 opt.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", enabled=device == "cuda"):
-                    loss = gradcache_nce_step(
-                        model, micro_list, temperature, pos_keys, nce, cfg
-                    )
-                d = None
-                queued_keys = None
+                loss, d = gradcache_nce_step(
+                    model,
+                    micro_list,
+                    temperature,
+                    pos_keys,
+                    nce,
+                    cfg,
+                    queue=queued,
+                    queue_keys=queued_keys,
+                    scaler=scaler,
+                )
             else:
                 q_ids, q_mask, d_ids, d_mask, pos_keys = dev_batch
                 opt.zero_grad(set_to_none=True)
@@ -966,7 +976,7 @@ def train(
                         q = model(q_ids, q_mask, role="query")
                         d = model(d_ids, d_mask, role="doc")
                         loss = nce(q, d, temperature, queued, pos_keys, queued_keys)
-            scaler.scale(loss).backward()
+                    scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt)
@@ -978,7 +988,7 @@ def train(
                     count_masked_false_negatives(pos_keys, queued_keys),
                 )
             # Enqueue after the loss so this step's docs are not also queue negatives.
-            if not gradcache and not cfg.sparse and queue_size > 0:
+            if not cfg.sparse and queue_size > 0:
                 queue.enqueue(d, pos_keys)
             if sparse_queue is not None and not gradcache:
                 sparse_queue.enqueue(d_sparse, pos_keys)

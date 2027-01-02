@@ -12,7 +12,6 @@ from mini_embed.eval import (
     load_or_bm25_beir,
     load_or_tokenize,
     run_eval,
-    truncate_text,
 )
 from mini_embed.infer import Embedder, Index
 from mini_embed.tokenizer import train_bpe
