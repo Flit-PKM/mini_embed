@@ -87,7 +87,7 @@ Val checkpointing during today’s `train` is **0.4× title + 0.6× rare**. Pret
 
 `ByteBPE` ([`src/mini_embed/tokenizer.py`](src/mini_embed/tokenizer.py)): `PAD=0`, bytes `1..256`, merges from `257`. The vocab has **no mask token**. Vocab stays unchanged. Proposed masking: a **learned mask vector** written over the span at the embedding stage (`SphereEncoder.tok` output), before positions / stem / blocks.
 
-Serving and eval already share one chunk policy: `chunk_token_ids` / `chunk_note_texts` — title + body, token windows of `max_len` (128 on `data/`), overlap **32** ([`src/mini_embed/chunking.py`](src/mini_embed/chunking.py), [`src/mini_embed/data.py`](src/mini_embed/data.py)). Pretrain chunks should follow that same policy so the encoder sees the windows search will actually index. `_sentences` in `data.py` already splits on `.!?` and newlines; sentence masking can reuse that splitter.
+Serving, eval, and dataprep share `chunk_note_texts` — structural sentence packing, title on chunk 0, `max_len` (128 on `data/`), overlap **32** ([`CHUNKING.md`](CHUNKING.md), [`src/mini_embed/chunking.py`](src/mini_embed/chunking.py)). Sentence boundaries come from the same splitter as chunking; JEPA masking can reuse it.
 
 ---
 

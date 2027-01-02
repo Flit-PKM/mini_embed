@@ -65,6 +65,8 @@ def test_chunk_note_texts_single_window(tmp_path: Path):
         assert composed[span["start"] : span["end"]] == span["text"]
         assert span["start"] < span["end"]
     assert long_spans[1]["start"] < long_spans[0]["end"]
+    assert "Title" in long_spans[0]["text"]
+    assert "Title" not in long_spans[1]["text"]
 
 
 @pytest.fixture

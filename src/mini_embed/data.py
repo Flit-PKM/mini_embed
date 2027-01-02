@@ -12,7 +12,14 @@ from pathlib import Path
 
 from datasets import load_dataset
 
-from mini_embed.chunking import chunk_token_ranges
+from mini_embed.chunking import (
+    CHUNK_POLICY,
+    NOTE_CHUNK_OVERLAP,
+    chunk_note_texts,
+    chunk_passage_texts,
+    compose_note_text,
+    first_sentence,
+)
 from mini_embed.config import MAX_LEN, VOCAB_SIZE
 from mini_embed.log import ensure_logging, get_logger, log_progress
 from mini_embed.tokenizer import ByteBPE, train_bpe
@@ -168,24 +175,32 @@ def article_split(article_id: str) -> str:
     return "test"
 
 
-def chunk_token_ids(ids: list[int], max_len: int = MAX_LEN, overlap: int = 32) -> list[list[int]]:
-    return [ids[a:b] for a, b in chunk_token_ranges(len(ids), max_len=max_len, overlap=overlap)]
+def chunks_by_article(chunks: list[dict]) -> dict[str, list[dict]]:
+    out: dict[str, list[dict]] = {}
+    for chunk in chunks:
+        out.setdefault(str(chunk.get("article") or chunk["id"]), []).append(chunk)
+    return out
 
 
-def _sentences(text: str) -> list[str]:
-    parts = []
-    buf = []
-    for ch in text:
-        buf.append(ch)
-        if ch in ".!?\n" and len(buf) > 20:
-            sent = "".join(buf).strip()
-            if sent:
-                parts.append(sent)
-            buf = []
-    tail = "".join(buf).strip()
-    if tail:
-        parts.append(tail)
-    return parts
+def expand_chunked_positives(
+    rows: list[dict], tokenizer: ByteBPE, max_len: int
+) -> list[dict]:
+    """One pair per structural passage chunk when the positive exceeds max_len tokens."""
+    expanded: list[dict] = []
+    for row in rows:
+        positive = (row.get("positive") or "").strip()
+        if not positive or len(tokenizer.encode(positive)) <= max_len:
+            expanded.append(row)
+            continue
+        pieces = chunk_passage_texts(
+            positive, tokenizer, max_len=max_len, overlap=NOTE_CHUNK_OVERLAP
+        )
+        if not pieces:
+            expanded.append(row)
+            continue
+        for piece in pieces:
+            expanded.append({**row, "positive": piece})
+    return expanded
 
 
 def title_tokens(title: str) -> list[str]:
@@ -229,11 +244,12 @@ def _article_pairs_and_chunks(
         return None
     article_id = str(row.get("id") or title)
     split = article_split(article_id)
-    body_ids = tokenizer.encode(text)
-    windows = chunk_token_ids(body_ids, max_len=max_len, overlap=32)
-    if not windows:
+    chunk_texts = chunk_note_texts(
+        title, text, tokenizer, max_len=max_len, overlap=NOTE_CHUNK_OVERLAP
+    )
+    if not chunk_texts:
         return None
-    lead = tokenizer.decode(windows[0])
+    lead = chunk_texts[0]
     pairs = [
         {
             "query": title,
@@ -242,26 +258,46 @@ def _article_pairs_and_chunks(
             "article": article_id,
         }
     ]
-    sents = _sentences(text)
-    if sents:
+    lead_query = first_sentence(text)
+    if lead_query:
         pairs.append(
             {
-                "query": sents[0][:400],
+                "query": lead_query,
                 "positive": lead,
                 "source": "wikipedia-lead",
                 "article": article_id,
             }
         )
     chunks: list[dict] = []
-    for i, window in enumerate(windows):
+    for i, chunk_text in enumerate(chunk_texts):
         chunks.append(
             {
                 "id": f"{article_id}:{i}",
                 "article": article_id,
                 "title": title,
-                "text": tokenizer.decode(window),
+                "text": chunk_text,
             }
         )
+    for i in range(1, len(chunk_texts)):
+        tail = chunk_texts[i]
+        pairs.append(
+            {
+                "query": title,
+                "positive": tail,
+                "source": "wikipedia-tail",
+                "article": article_id,
+            }
+        )
+        snippet = first_sentence(tail)
+        if snippet and snippet.lower() != title.lower():
+            pairs.append(
+                {
+                    "query": snippet,
+                    "positive": tail,
+                    "source": "wikipedia-tail",
+                    "article": article_id,
+                }
+            )
     return split, pairs, chunks
 
 
@@ -544,26 +580,30 @@ def rare_token_for_title(title: str, token_counts: dict[str, int], rare_max: int
 def rare_train_pairs(
     pairs: list[dict],
     token_counts: dict[str, int],
+    article_chunks: dict[str, list[dict]] | None = None,
     rare_max: int = 2,
 ) -> list[dict]:
-    leads = {
-        pair.get("article"): pair.get("positive")
-        for pair in pairs
-        if pair.get("source") == "wikipedia-title" and pair.get("article")
-    }
     rows = []
     for pair in pairs:
         if pair.get("source") != "wikipedia-title":
             continue
         article = pair.get("article")
         rare = rare_token_for_title(pair.get("query") or "", token_counts, rare_max=rare_max)
-        lead = leads.get(article) or pair.get("positive")
-        if not rare or not lead:
+        if not rare or not article:
+            continue
+        positive = pair.get("positive")
+        token = rare.lower()
+        if article_chunks:
+            for chunk in article_chunks.get(str(article), []):
+                if token in chunk["text"].lower():
+                    positive = chunk["text"]
+                    break
+        if not positive:
             continue
         rows.append(
             {
                 "query": rare,
-                "positive": lead,
+                "positive": positive,
                 "source": "wikipedia-rare",
                 "article": article,
             }
@@ -622,16 +662,15 @@ def _passage_chunks_from_text(
     text = (text or "").strip()
     if len(text) < 80:
         return []
-    ids = tokenizer.encode(text)
-    windows = chunk_token_ids(ids, max_len=max_len, overlap=32)
+    chunk_texts = chunk_passage_texts(text, tokenizer, max_len=max_len, overlap=NOTE_CHUNK_OVERLAP)
     out: list[dict] = []
-    for i, window in enumerate(windows):
+    for i, chunk_text in enumerate(chunk_texts):
         out.append(
             {
                 "id": f"{chunk_id}:{i}",
                 "article": article_id,
                 "title": title,
-                "text": tokenizer.decode(window),
+                "text": chunk_text,
                 "source": source,
             }
         )
@@ -794,7 +833,7 @@ def prepare_dataset(
                 continue
             article_id = str(row.get("id") or title)
             if article_split(article_id) == "train" and len(sample_texts) < need_samples:
-                sample_texts.append(f"{title}\n{text[:2000]}")
+                sample_texts.append(compose_note_text(title, text[:2000]))
                 log_progress(log, len(sample_texts), need_samples, 1000, "tokenizer samples")
             if len(cached_articles) < need_articles:
                 cached_articles.append({"title": title, "text": text, "id": article_id})
@@ -827,14 +866,24 @@ def prepare_dataset(
     train_pairs = cap_wiki_articles(wiki_pairs["train"], caps["wikipedia"], rng)
     val_pairs = list(wiki_pairs["val"])
     token_counts = title_token_counts(wiki_pairs["train"])
+    train_article_chunks = chunks_by_article(wiki_chunks["train"])
+    val_article_chunks = chunks_by_article(wiki_chunks["val"])
     if rare_pairs:
-        train_pairs.extend(rare_train_pairs(wiki_pairs["train"], token_counts))
-        val_pairs.extend(rare_train_pairs(wiki_pairs["val"], token_counts))
+        train_pairs.extend(
+            rare_train_pairs(
+                wiki_pairs["train"], token_counts, article_chunks=train_article_chunks
+            )
+        )
+        val_pairs.extend(
+            rare_train_pairs(wiki_pairs["val"], token_counts, article_chunks=val_article_chunks)
+        )
         log.info("added rare-token pairs")
     if supervised:
         sup_train, sup_val = split_supervised(supervised, rng)
         train_pairs.extend(sup_train)
         val_pairs.extend(sup_val)
+    train_pairs = expand_chunked_positives(train_pairs, tokenizer, max_len)
+    val_pairs = expand_chunked_positives(val_pairs, tokenizer, max_len)
     rng.shuffle(train_pairs)
     rng.shuffle(val_pairs)
     files = {
@@ -870,6 +919,8 @@ def prepare_dataset(
         "rare_pairs": rare_pairs,
         "vocab_size": vocab_size,
         "max_len": max_len,
+        "chunk_policy": CHUNK_POLICY,
+        "chunk_overlap": NOTE_CHUNK_OVERLAP,
         "wiki_sample_rule": WIKI_SAMPLE_RULE,
         "pair_caps": caps,
         "datasets": DATASETS,

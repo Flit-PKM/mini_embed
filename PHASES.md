@@ -1,6 +1,6 @@
 # Phases
 
-Architecture selection and scale-up use **different data harnesses**. Only compare eval JSON with the same `harness` block (or use `scripts/accuracy_from_eval.py --same-harness-only`).
+Architecture selection and scale-up use **different data harnesses**. Only compare eval JSON with the same `harness` block (`chunk_policy`, `beir_index`, `test_chunks` sha, `max_len`; see `scripts/accuracy_from_eval.py --same-harness-only`).
 
 **Deploy target:** CPU encode on a small VM. Ship-candidate evals use `eval --device cpu`.
 

@@ -48,6 +48,8 @@ def harness_key(report: dict[str, Any]) -> str:
         [
             str(h.get("data_dir", "?")),
             f"len{h.get('max_len', '?')}",
+            str(h.get("chunk_policy", "?")),
+            str(h.get("beir_index", "?")),
             (h.get("test_chunks_sha256") or "")[:12],
         ]
     )

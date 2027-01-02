@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from datasets import load_dataset
 
+from mini_embed.chunking import CHUNK_POLICY, NOTE_CHUNK_OVERLAP, chunks_for_document
 from mini_embed.data import BEIR_DATASETS, TOKEN_RE, file_sha256, read_jsonl
 from mini_embed.infer import Embedder, Index, prefix_normalize
 from mini_embed.log import ensure_logging, get_logger, log_progress
@@ -147,7 +148,7 @@ def _bm25_index(docs: list[list[str]]) -> dict:
     return {"docs": docs, "n_docs": n_docs, "avgdl": avgdl, "df": df, "inverted": inverted}
 
 
-def _bm25_rank(index: dict, query: str, doc_ids: list[str], k: int) -> list[str]:
+def _bm25_scores(index: dict, query: str) -> np.ndarray:
     docs = index["docs"]
     scores = np.zeros(len(docs), dtype=np.float32)
     k1 = 1.2
@@ -160,12 +161,58 @@ def _bm25_rank(index: dict, query: str, doc_ids: list[str], k: int) -> list[str]
         for idx, freq in postings:
             denom = freq + k1 * (1.0 - b + b * (len(docs[idx]) / max(index["avgdl"], 1e-6)))
             scores[idx] += idf * (freq * (k1 + 1.0) / denom)
-    topk = min(k, len(docs))
+    return scores
+
+
+def _bm25_rank(index: dict, query: str, doc_ids: list[str], k: int) -> list[str]:
+    scores = _bm25_scores(index, query)
+    topk = min(k, len(doc_ids))
     if not topk:
         return []
     idx = np.argpartition(-scores, kth=topk - 1)[:topk]
     idx = idx[np.argsort(-scores[idx])]
     return [doc_ids[int(i)] for i in idx]
+
+
+def _bm25_rank_documents(
+    chunks: list[dict], scores: np.ndarray, k: int
+) -> list[str]:
+    """Max-pool chunk BM25 scores per parent document id."""
+    best: dict[str, float] = {}
+    for i, chunk in enumerate(chunks):
+        doc_id = str(chunk.get("article") or chunk["id"])
+        score = float(scores[i])
+        prev = best.get(doc_id)
+        if prev is None or score > prev:
+            best[doc_id] = score
+    return sorted(best, key=lambda doc_id: best[doc_id], reverse=True)[:k]
+
+
+def beir_corpus_chunks(
+    docs: list[dict],
+    tokenizer,
+    max_len: int,
+    overlap: int = NOTE_CHUNK_OVERLAP,
+) -> list[dict]:
+    chunks: list[dict] = []
+    for doc in docs:
+        title = (doc.get("title") or "").strip()
+        body = (doc.get("text") or "").strip()
+        chunks.extend(
+            chunks_for_document(
+                str(doc["id"]),
+                title,
+                body,
+                tokenizer,
+                max_len=max_len,
+                overlap=overlap,
+            )
+        )
+    return chunks
+
+
+def _hit_doc_ids(hits: list[dict]) -> list[str]:
+    return [str(h.get("article") or h["id"]) for h in hits]
 
 
 def bm25_wikipedia(chunks: list[dict], queries: list[dict], k: int = 10) -> dict:
@@ -206,20 +253,21 @@ def bm25_beir(
     tokenizer,
     max_len: int,
     k: int = 10,
+    overlap: int = NOTE_CHUNK_OVERLAP,
 ) -> dict:
-    truncated_docs = [truncate_text(tokenizer, doc["text"], max_len) for doc in docs]
+    chunks = beir_corpus_chunks(docs, tokenizer, max_len=max_len, overlap=overlap)
     truncated_queries = [
         truncate_text(tokenizer, (row.get("text") or row.get("title") or "").strip(), max_len)
         for row in queries
     ]
-    index = _bm25_index([_word_tokens(text) for text in truncated_docs])
-    doc_ids = [doc["id"] for doc in docs]
+    index = _bm25_index([_word_tokens(c["text"]) for c in chunks])
     recalls = []
     mrrs = []
     ndcgs = []
     for n, (row, query) in enumerate(zip(queries, truncated_queries, strict=True), start=1):
         qid = str(row["_id"])
-        ranked = _bm25_rank(index, query, doc_ids, k)
+        scores = _bm25_scores(index, query)
+        ranked = _bm25_rank_documents(chunks, scores, k)
         relevant = {cid for cid, score in qrels[qid].items() if score > 0}
         hit_set = set(ranked) & relevant
         recalls.append(len(hit_set) / max(len(relevant), 1))
@@ -238,6 +286,8 @@ def bm25_beir(
         f"ndcg@{k}": float(np.mean(ndcgs) if ndcgs else 0.0),
         "n": n,
         "max_len": max_len,
+        "chunk_policy": CHUNK_POLICY,
+        "chunk_overlap": overlap,
         "tokenizer": tokenizer.fingerprint(),
     }
 
@@ -254,7 +304,7 @@ def load_or_bm25_beir(
     revision: str | None = None,
     qrels_revision: str | None = None,
 ) -> dict:
-    truncated_docs = [truncate_text(tokenizer, doc["text"], max_len) for doc in docs]
+    chunks = beir_corpus_chunks(docs, tokenizer, max_len=max_len, overlap=NOTE_CHUNK_OVERLAP)
     truncated_queries = [
         truncate_text(tokenizer, (row.get("text") or row.get("title") or "").strip(), max_len)
         for row in queries
@@ -265,7 +315,9 @@ def load_or_bm25_beir(
         "qrels_revision": qrels_revision,
         "tokenizer": tokenizer.fingerprint(),
         "max_len": max_len,
-        "docs": _texts_sha256(truncated_docs),
+        "chunk_policy": CHUNK_POLICY,
+        "chunk_overlap": NOTE_CHUNK_OVERLAP,
+        "chunks": _texts_sha256([c["text"] for c in chunks]),
         "queries": _texts_sha256(truncated_queries),
         "k": k,
     }
@@ -419,7 +471,7 @@ def eval_beir(
     for row in corpus:
         title = (row.get("title") or "").strip()
         text = (row.get("text") or "").strip()
-        docs.append({"id": str(row["_id"]), "text": f"{title}\n{text}".strip()})
+        docs.append({"id": str(row["_id"]), "title": title, "text": text})
     qrels: dict[str, dict[str, int]] = {}
     for row in qrels_ds:
         qid = str(row["query-id"] if "query-id" in row else row.get("query_id"))
@@ -431,16 +483,34 @@ def eval_beir(
         query_rows = list(query_rows)
         rng.shuffle(query_rows)
         query_rows = query_rows[:max_queries]
-    log.info("BEIR %s docs=%s queries=%s", name, len(docs), len(query_rows))
-    doc_texts = [d["text"] for d in docs]
+    chunks = beir_corpus_chunks(
+        docs,
+        embedder.tokenizer,
+        max_len=embedder.max_len,
+        overlap=NOTE_CHUNK_OVERLAP,
+    )
+    log.info(
+        "BEIR %s docs=%s chunks=%s queries=%s",
+        name,
+        len(docs),
+        len(chunks),
+        len(query_rows),
+    )
+    chunk_texts = [c["text"] for c in chunks]
     qtexts = [(q.get("text") or q.get("title") or "").strip() for q in query_rows]
+    chunks_key = json.dumps(
+        [{"id": c["id"], "article": c.get("article"), "text": c["text"]} for c in chunks],
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    chunks_sha = hashlib.sha256(chunks_key.encode("utf-8")).hexdigest()
     if data_dir is not None:
         cache_dir = _token_cache_dir(data_dir, embedder)
-        doc_ids = load_or_tokenize(
+        chunk_ids = load_or_tokenize(
             embedder,
-            doc_texts,
-            cache_dir / f"beir_{name}_docs.json",
-            _texts_sha256(doc_texts),
+            chunk_texts,
+            cache_dir / f"beir_{name}_chunks.json",
+            chunks_sha,
         )
         query_ids = load_or_tokenize(
             embedder,
@@ -450,10 +520,10 @@ def eval_beir(
         )
         index = Index.build(
             embedder,
-            docs,
-            ids=doc_ids,
+            chunks,
+            ids=chunk_ids,
             index_dtype=index_dtype,
-            article_pool=article_pool,
+            article_pool=True,
             sparse_weight=sparse_weight,
             binary_rescore=binary_rescore,
             dim=dim,
@@ -463,9 +533,9 @@ def eval_beir(
     else:
         index = Index.build(
             embedder,
-            docs,
+            chunks,
             index_dtype=index_dtype,
-            article_pool=article_pool,
+            article_pool=True,
             sparse_weight=sparse_weight,
             binary_rescore=binary_rescore,
             dim=dim,
@@ -481,9 +551,9 @@ def eval_beir(
     for i, q in enumerate(query_rows, start=1):
         qid = str(q["_id"])
         sparse = qspars[i - 1] if sparse_weight else None
-        hits = index.search(qvecs[i - 1], k=k, query_sparse=sparse)
+        hits = index.search(qvecs[i - 1], k=k, query_sparse=sparse, article_pool=True)
         relevant = {cid for cid, score in qrels[qid].items() if score > 0}
-        ranked = [h["id"] for h in hits]
+        ranked = _hit_doc_ids(hits)
         hit_set = set(ranked) & relevant
         recalls.append(len(hit_set) / max(len(relevant), 1))
         rr = 0.0
@@ -590,10 +660,15 @@ def eval_harness_metadata(data_dir: Path, max_len: int) -> dict:
     harness: dict = {
         "data_dir": str(data_dir),
         "max_len": max_len,
+        "chunk_policy": CHUNK_POLICY,
+        "chunk_overlap": NOTE_CHUNK_OVERLAP,
+        "beir_index": "structural_chunks",
     }
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         harness["max_articles"] = manifest.get("max_articles")
+        harness["chunk_policy"] = manifest.get("chunk_policy") or harness["chunk_policy"]
+        harness["chunk_overlap"] = manifest.get("chunk_overlap") or harness["chunk_overlap"]
         counts = manifest.get("counts") or {}
         harness["train_pairs"] = counts.get("train_pairs")
         files = manifest.get("files") or {}

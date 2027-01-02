@@ -184,22 +184,20 @@ def test_bm25_beir_ranks_matching_document():
     assert result["tokenizer"] == tok.fingerprint()
 
 
-def test_bm25_beir_truncation_drops_late_cue():
-    filler = " ".join(["pad"] * 40)
+def test_bm25_beir_structural_chunks_preserve_late_cue():
+    filler = ". ".join(["padword"] * 40) + ". "
     docs = [
-        {"id": "hit", "text": f"{filler} latecue"},
-        {"id": "early", "text": "latecue appears in this short document"},
+        {"id": "hit", "text": f"{filler} latecue ends here."},
+        {"id": "early", "text": "latecue appears in this short document."},
     ]
     queries = [{"_id": "q1", "text": "latecue"}]
     qrels = {"q1": {"hit": 1}}
     tok = train_bpe([docs[0]["text"], docs[1]["text"], "latecue"], vocab_size=512)
-    truncated = truncate_text(tok, docs[0]["text"], 8)
-    assert "latecue" not in truncated.lower()
-    assert "latecue" in truncate_text(tok, docs[1]["text"], 8).lower()
     full = bm25_beir(docs, queries, qrels, tok, max_len=256, k=2)
-    cut = bm25_beir(docs, queries, qrels, tok, max_len=8, k=1)
+    chunked = bm25_beir(docs, queries, qrels, tok, max_len=16, k=2)
     assert full["recall@2"] == 1.0
-    assert cut["recall@1"] == 0.0
+    assert chunked["recall@2"] == 1.0
+    assert chunked["chunk_policy"] == "structural"
 
 
 def test_bm25_beir_cache_respects_tokenizer_and_max_len(tmp_path: Path, monkeypatch):

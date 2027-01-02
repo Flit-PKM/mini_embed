@@ -105,8 +105,9 @@ CPU inference is the default (`--device cpu`).
 
 ## Embed a note
 
-Notes are split into `{max_len}`-token windows with 32-token overlap.
-Title and body are combined as `title\\n\\nbody`.
+Long notes use sentence-aware chunks (up to `{max_len}` tokens, 32-token overlap).
+The title appears only in chunk 0; title and body are composed as `title\\n\\nbody`.
+See `CHUNKING.md` in the source repo for policy details.
 
 ```bash
 .venv/bin/python embed.py index-note \\

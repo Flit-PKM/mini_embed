@@ -114,7 +114,7 @@ uv run python scripts/accuracy_from_eval.py --same-harness-only artifacts/phase1
 
 ## Data — train chunks for JEPA
 
-`prepare` now writes `train_chunks.jsonl` (Wikipedia **train**-split windows, same overlap as eval). Existing `data/` dirs:
+`prepare` writes `train_chunks.jsonl` (Wikipedia **train** split, same structural chunking as `index-note` and chunked BEIR eval; see [CHUNKING.md](CHUNKING.md)). After re-prepare, delete stale `data/*/eval_tokens/` and `data/bm25_beir_*.json` so eval rebuilds chunk caches. Existing `data/` dirs:
 
 ```bash
 uv run python -m mini_embed backfill-train-chunks --data data
