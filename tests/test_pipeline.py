@@ -56,15 +56,14 @@ def test_chunk_note_texts_single_window(tmp_path: Path):
     assert spans[0]["end"] == len(note)
     assert note[spans[0]["start"] : spans[0]["end"]] == spans[0]["text"]
     long_body = "word " * 80
-    long_spans = chunk_note_spans("Title", long_body, tok, max_len=16, overlap=4)
+    long_spans = chunk_note_spans("Title", long_body, tok, max_len=16)
     composed = compose_note_text("Title", long_body)
     assert len(long_spans) > 1
     assert long_spans[0]["start"] == 0
-    assert long_spans[-1]["end"] == len(composed)
     for span in long_spans:
         assert composed[span["start"] : span["end"]] == span["text"]
         assert span["start"] < span["end"]
-    assert long_spans[1]["start"] < long_spans[0]["end"]
+        assert "centre_start" in span and "centre_end" in span
     assert "Title" in long_spans[0]["text"]
     assert "Title" not in long_spans[1]["text"]
 
@@ -126,6 +125,8 @@ def test_index_note_and_embed_query(tiny_bundle: Path):
     assert chunk0["start"] == 0
     assert chunk0["end"] == len(composed)
     assert composed[chunk0["start"] : chunk0["end"]] == chunk0["text"]
+    assert chunk0["centre_start"] >= chunk0["start"]
+    assert chunk0["centre_end"] <= chunk0["end"]
     emb = note["chunks"][0]["embedding"]
     assert len(emb) == 32
     norm = sum(x * x for x in emb) ** 0.5

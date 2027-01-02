@@ -46,6 +46,8 @@ def index_note(
                 "text": span["text"],
                 "start": span["start"],
                 "end": span["end"],
+                "centre_start": span["centre_start"],
+                "centre_end": span["centre_end"],
                 "embedding": [float(x) for x in vec.tolist()],
             }
         )

@@ -10,7 +10,12 @@ import numpy as np
 import torch
 from datasets import load_dataset
 
-from mini_embed.chunking import CHUNK_POLICY, NOTE_CHUNK_OVERLAP, chunks_for_document
+from mini_embed.chunking import (
+    aggregate_pool_score,
+    chunk_settings,
+    chunks_for_document,
+    configure_chunking,
+)
 from mini_embed.data import BEIR_DATASETS, TOKEN_RE, file_sha256, read_jsonl
 from mini_embed.infer import Embedder, Index, prefix_normalize
 from mini_embed.log import ensure_logging, get_logger, log_progress
@@ -175,24 +180,25 @@ def _bm25_rank(index: dict, query: str, doc_ids: list[str], k: int) -> list[str]
 
 
 def _bm25_rank_documents(
-    chunks: list[dict], scores: np.ndarray, k: int
+    chunks: list[dict], scores: np.ndarray, k: int, pool_score: str | None = None
 ) -> list[str]:
-    """Max-pool chunk BM25 scores per parent document id."""
-    best: dict[str, float] = {}
+    """Pool chunk BM25 scores per parent document id (max, or top-2 mean)."""
+    grouped: dict[str, list[float]] = {}
     for i, chunk in enumerate(chunks):
         doc_id = str(chunk.get("article") or chunk["id"])
-        score = float(scores[i])
-        prev = best.get(doc_id)
-        if prev is None or score > prev:
-            best[doc_id] = score
-    return sorted(best, key=lambda doc_id: best[doc_id], reverse=True)[:k]
+        grouped.setdefault(doc_id, []).append(float(scores[i]))
+    pooled = {
+        doc_id: aggregate_pool_score(doc_scores, pool_score)
+        for doc_id, doc_scores in grouped.items()
+    }
+    return sorted(pooled, key=lambda doc_id: pooled[doc_id], reverse=True)[:k]
 
 
 def beir_corpus_chunks(
     docs: list[dict],
     tokenizer,
     max_len: int,
-    overlap: int = NOTE_CHUNK_OVERLAP,
+    overlap: int | None = None,
 ) -> list[dict]:
     chunks: list[dict] = []
     for doc in docs:
@@ -253,7 +259,8 @@ def bm25_beir(
     tokenizer,
     max_len: int,
     k: int = 10,
-    overlap: int = NOTE_CHUNK_OVERLAP,
+    overlap: int | None = None,
+    pool_score: str | None = None,
 ) -> dict:
     chunks = beir_corpus_chunks(docs, tokenizer, max_len=max_len, overlap=overlap)
     truncated_queries = [
@@ -267,7 +274,7 @@ def bm25_beir(
     for n, (row, query) in enumerate(zip(queries, truncated_queries, strict=True), start=1):
         qid = str(row["_id"])
         scores = _bm25_scores(index, query)
-        ranked = _bm25_rank_documents(chunks, scores, k)
+        ranked = _bm25_rank_documents(chunks, scores, k, pool_score=pool_score)
         relevant = {cid for cid, score in qrels[qid].items() if score > 0}
         hit_set = set(ranked) & relevant
         recalls.append(len(hit_set) / max(len(relevant), 1))
@@ -286,9 +293,9 @@ def bm25_beir(
         f"ndcg@{k}": float(np.mean(ndcgs) if ndcgs else 0.0),
         "n": n,
         "max_len": max_len,
-        "chunk_policy": CHUNK_POLICY,
-        "chunk_overlap": overlap,
+        **chunk_settings(),
         "tokenizer": tokenizer.fingerprint(),
+        "pool_score": pool_score or chunk_settings()["pool_score"],
     }
 
 
@@ -304,7 +311,7 @@ def load_or_bm25_beir(
     revision: str | None = None,
     qrels_revision: str | None = None,
 ) -> dict:
-    chunks = beir_corpus_chunks(docs, tokenizer, max_len=max_len, overlap=NOTE_CHUNK_OVERLAP)
+    chunks = beir_corpus_chunks(docs, tokenizer, max_len=max_len)
     truncated_queries = [
         truncate_text(tokenizer, (row.get("text") or row.get("title") or "").strip(), max_len)
         for row in queries
@@ -315,8 +322,7 @@ def load_or_bm25_beir(
         "qrels_revision": qrels_revision,
         "tokenizer": tokenizer.fingerprint(),
         "max_len": max_len,
-        "chunk_policy": CHUNK_POLICY,
-        "chunk_overlap": NOTE_CHUNK_OVERLAP,
+        **chunk_settings(),
         "chunks": _texts_sha256([c["text"] for c in chunks]),
         "queries": _texts_sha256(truncated_queries),
         "k": k,
@@ -345,6 +351,7 @@ def eval_wikipedia(
     k: int = 10,
     index_dtype: str = "float32",
     article_pool: bool = False,
+    pool_score: str | None = None,
     sparse_weight: float = 0.0,
     binary_rescore: bool = False,
     dim: int | None = None,
@@ -378,6 +385,7 @@ def eval_wikipedia(
         ids=chunk_ids,
         index_dtype=index_dtype,
         article_pool=article_pool,
+        pool_score=pool_score or chunk_settings()["pool_score"],
         sparse_weight=sparse_weight,
         binary_rescore=binary_rescore,
         dim=dim,
@@ -436,6 +444,7 @@ def eval_beir(
     data_dir: Path | None = None,
     index_dtype: str = "float32",
     article_pool: bool = False,
+    pool_score: str | None = None,
     sparse_weight: float = 0.0,
     binary_rescore: bool = False,
     dim: int | None = None,
@@ -487,7 +496,6 @@ def eval_beir(
         docs,
         embedder.tokenizer,
         max_len=embedder.max_len,
-        overlap=NOTE_CHUNK_OVERLAP,
     )
     log.info(
         "BEIR %s docs=%s chunks=%s queries=%s",
@@ -524,6 +532,7 @@ def eval_beir(
             ids=chunk_ids,
             index_dtype=index_dtype,
             article_pool=True,
+            pool_score=pool_score or chunk_settings()["pool_score"],
             sparse_weight=sparse_weight,
             binary_rescore=binary_rescore,
             dim=dim,
@@ -536,6 +545,7 @@ def eval_beir(
             chunks,
             index_dtype=index_dtype,
             article_pool=True,
+            pool_score=pool_score or chunk_settings()["pool_score"],
             sparse_weight=sparse_weight,
             binary_rescore=binary_rescore,
             dim=dim,
@@ -654,21 +664,35 @@ def artifact_bytes(ckpt: Path) -> dict[str, int]:
     return out
 
 
+def apply_manifest_chunking(data_dir: Path) -> None:
+    manifest_path = data_dir / "manifest.json"
+    if not manifest_path.exists():
+        return
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    configure_chunking(
+        policy=manifest.get("chunk_policy"),
+        window_radius=manifest.get("window_radius"),
+        overlap=manifest.get("chunk_overlap"),
+    )
+
+
 def eval_harness_metadata(data_dir: Path, max_len: int) -> dict:
     """Snapshot identity for cross-run comparability (see PHASES.md)."""
     manifest_path = data_dir / "manifest.json"
     harness: dict = {
         "data_dir": str(data_dir),
         "max_len": max_len,
-        "chunk_policy": CHUNK_POLICY,
-        "chunk_overlap": NOTE_CHUNK_OVERLAP,
-        "beir_index": "structural_chunks",
+        **chunk_settings(),
+        "beir_index": f"{chunk_settings()['chunk_policy']}_chunks",
     }
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         harness["max_articles"] = manifest.get("max_articles")
         harness["chunk_policy"] = manifest.get("chunk_policy") or harness["chunk_policy"]
         harness["chunk_overlap"] = manifest.get("chunk_overlap") or harness["chunk_overlap"]
+        if manifest.get("window_radius") is not None:
+            harness["window_radius"] = manifest.get("window_radius")
+        harness["beir_index"] = f"{harness['chunk_policy']}_chunks"
         counts = manifest.get("counts") or {}
         harness["train_pairs"] = counts.get("train_pairs")
         files = manifest.get("files") or {}
@@ -686,11 +710,18 @@ def run_eval(
     device: str | None = None,
     index_dtype: str = "float32",
     article_pool: bool = False,
+    pool_score: str | None = None,
     sparse_weight: float = 0.0,
     binary_rescore: bool = False,
     dims: list[int] | None = None,
+    chunk_policy: str | None = None,
+    window_radius: int | None = None,
 ) -> dict:
     ensure_logging()
+    if chunk_policy is None and window_radius is None:
+        apply_manifest_chunking(data_dir)
+    else:
+        configure_chunking(policy=chunk_policy, window_radius=window_radius)
     if device is None:
         meta_path = Path(ckpt) / "config.json"
         ternary = False
@@ -725,6 +756,7 @@ def run_eval(
     index_kwargs = {
         "index_dtype": index_dtype,
         "article_pool": article_pool,
+        "pool_score": pool_score,
         "sparse_weight": sparse_weight,
         "binary_rescore": binary_rescore,
     }
@@ -792,9 +824,12 @@ def run_untrained_eval(
     device: str | None = None,
     index_dtype: str = "float32",
     article_pool: bool = False,
+    pool_score: str | None = None,
     sparse_weight: float = 0.0,
     binary_rescore: bool = False,
     dims: list[int] | None = None,
+    chunk_policy: str | None = None,
+    window_radius: int | None = None,
 ) -> dict:
     ckpt = save_untrained(data_dir, out_dir, sphere=sphere, seed=seed)
     return run_eval(
@@ -805,7 +840,10 @@ def run_untrained_eval(
         device=device,
         index_dtype=index_dtype,
         article_pool=article_pool,
+        pool_score=pool_score,
         sparse_weight=sparse_weight,
         binary_rescore=binary_rescore,
         dims=dims,
+        chunk_policy=chunk_policy,
+        window_radius=window_radius,
     )

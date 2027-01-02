@@ -105,8 +105,9 @@ CPU inference is the default (`--device cpu`).
 
 ## Embed a note
 
-Long notes use sentence-aware chunks (up to `{max_len}` tokens, 32-token overlap).
-The title appears only in chunk 0; title and body are composed as `title\\n\\nbody`.
+Long notes use sentence windows (up to `{max_len}` tokens): each chunk is one
+sentence plus the sentence before and after it. The title appears only in the
+first window; title and body are composed as `title\\n\\nbody`.
 See `CHUNKING.md` in the source repo for policy details.
 
 ```bash
@@ -118,6 +119,7 @@ See `CHUNKING.md` in the source repo for policy details.
 Stdout is one JSON object. Each `chunks[].embedding` is a list of `{dim}` floats.
 `start` / `end` are 0-based character offsets into the composed note
 (`title\\n\\nbody`); `end` is exclusive, so the chunk text is `note[start:end]`.
+`centre_start` / `centre_end` mark the centre sentence inside that window.
 Long notes produce multiple chunks (`ordinal` 0, 1, …). Sample (embedding truncated):
 
 ```json
@@ -132,6 +134,8 @@ Long notes produce multiple chunks (`ordinal` 0, 1, …). Sample (embedding trun
       "text": "My note\\n\\nLong body text...",
       "start": 0,
       "end": 26,
+      "centre_start": 9,
+      "centre_end": 26,
       "embedding": [0.0369, -0.0256, 0.0049, ...]
     }}
   ]

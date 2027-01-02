@@ -87,7 +87,7 @@ Val checkpointing during today’s `train` is **0.4× title + 0.6× rare**. Pret
 
 `ByteBPE` ([`src/mini_embed/tokenizer.py`](src/mini_embed/tokenizer.py)): `PAD=0`, bytes `1..256`, merges from `257`. The vocab has **no mask token**. Vocab stays unchanged. Proposed masking: a **learned mask vector** written over the span at the embedding stage (`SphereEncoder.tok` output), before positions / stem / blocks.
 
-Serving, eval, and dataprep share `chunk_note_texts` — structural sentence packing, title on chunk 0, `max_len` (128 on `data/`), overlap **32** ([`CHUNKING.md`](CHUNKING.md), [`src/mini_embed/chunking.py`](src/mini_embed/chunking.py)). Sentence boundaries come from the same splitter as chunking; JEPA masking can reuse it.
+Serving, eval, and dataprep share `chunk_note_texts` — sentence windows (one sentence plus neighbours), title on the first window, `max_len` (128 on `data/`) ([`CHUNKING.md`](CHUNKING.md), [`src/mini_embed/chunking.py`](src/mini_embed/chunking.py)). Sentence boundaries come from the same splitter as chunking; JEPA masking can reuse it.
 
 ---
 
@@ -209,11 +209,11 @@ Reversing the order of contrastive batches likely does little when data is shuff
 
 ## Chunking notes
 
-**Today (keep as the default for rank):** Wikipedia eval chunks and `index-note` both use title + body, `ByteBPE` windows of `max_len`, overlap 32. Note search currently returns per-chunk embeddings; the app decides how to score a note.
+**Today (keep as the default for rank):** Wikipedia eval chunks and `index-note` both use sentence windows over title + body, `max_len` tokens, neighbour radius 1. Note search returns per-chunk embeddings; pooling a note uses the best chunk score, or the top-2 mean if asked.
 
 **Pretrain:** same windows, so masked-span training sees the same units the index stores.
 
-**Search-side ideas from the brief, still unbuilt:** sentence chunks, or 2–3 sentence overlapping windows, optionally prefixed with note title / heading; note score = max or top-k mean of chunk scores. Any of those would be a **new harness** unless train, eval, and `index-note` all switch together. Serving matches training is a constraint I keep repeating ([README.md](README.md)). Rank sentence-chunk evals only against other sentence-chunk rows.
+**Old structural runs are a different harness.** Rank sentence-window evals only against other sentence-window rows. Re-prepare, retrain, and re-index before comparing with older numbers ([CHUNKING.md](CHUNKING.md), [README.md](README.md)).
 
 ---
 

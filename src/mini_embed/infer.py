@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from mini_embed.checkpoint import load_model
+from mini_embed.chunking import POOL_SCORE, aggregate_pool_score
 from mini_embed.log import ensure_logging, get_logger, log_progress
 from mini_embed.tokenizer import pad_batch
 
@@ -142,6 +143,7 @@ class Index:
         self.binary = binary
         self.dtype = meta.get("index_dtype", "float32")
         self.article_pool = bool(meta.get("article_pool", False))
+        self.pool_score = str(meta.get("pool_score") or POOL_SCORE)
         self.sparse_weight = float(meta.get("sparse_weight", 0.0))
         self.binary_rescore = bool(meta.get("binary_rescore", False))
         self.dim = int(meta.get("dim") or (self.vectors.shape[1] if self.vectors.size else 0))
@@ -170,6 +172,7 @@ class Index:
         ids: list[list[int]] | None = None,
         index_dtype: str = "float32",
         article_pool: bool = False,
+        pool_score: str = POOL_SCORE,
         sparse_weight: float = 0.0,
         binary_rescore: bool = False,
         dim: int | None = None,
@@ -204,6 +207,7 @@ class Index:
             "n": len(chunks),
             "index_dtype": index_dtype,
             "article_pool": article_pool,
+            "pool_score": pool_score,
             "sparse_weight": sparse_weight,
             "binary_rescore": binary_rescore,
         }
@@ -309,16 +313,18 @@ class Index:
         return hits
 
     def _article_hits(self, scores: np.ndarray, k: int) -> list[dict]:
-        best: dict[str, tuple[int, float]] = {}
+        grouped: dict[str, list[tuple[int, float]]] = {}
         for i, chunk in enumerate(self.chunks):
             article = str(chunk.get("article") or chunk.get("id"))
-            score = float(scores[i])
-            prev = best.get(article)
-            if prev is None or score > prev[1]:
-                best[article] = (i, score)
-        ranked = sorted(best.values(), key=lambda item: item[1], reverse=True)[:k]
+            grouped.setdefault(article, []).append((i, float(scores[i])))
+        ranked: list[tuple[int, float]] = []
+        for items in grouped.values():
+            best_i, best_chunk = max(items, key=lambda item: item[1])
+            pooled = aggregate_pool_score([score for _i, score in items], self.pool_score)
+            ranked.append((best_i, pooled if self.pool_score != "max" else best_chunk))
+        ranked.sort(key=lambda item: item[1], reverse=True)
         hits = []
-        for i, score in ranked:
+        for i, score in ranked[:k]:
             item = dict(self.chunks[i])
             item["score"] = score
             hits.append(item)

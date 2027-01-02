@@ -12,7 +12,6 @@ from mini_embed.eval import (
     load_or_bm25_beir,
     load_or_tokenize,
     run_eval,
-    truncate_text,
 )
 from mini_embed.infer import Embedder, Index
 from mini_embed.tokenizer import train_bpe
@@ -184,7 +183,7 @@ def test_bm25_beir_ranks_matching_document():
     assert result["tokenizer"] == tok.fingerprint()
 
 
-def test_bm25_beir_structural_chunks_preserve_late_cue():
+def test_bm25_beir_sentence_window_chunks_preserve_late_cue():
     filler = ". ".join(["padword"] * 40) + ". "
     docs = [
         {"id": "hit", "text": f"{filler} latecue ends here."},
@@ -197,7 +196,7 @@ def test_bm25_beir_structural_chunks_preserve_late_cue():
     chunked = bm25_beir(docs, queries, qrels, tok, max_len=16, k=2)
     assert full["recall@2"] == 1.0
     assert chunked["recall@2"] == 1.0
-    assert chunked["chunk_policy"] == "structural"
+    assert chunked["chunk_policy"] == "sentence_window"
 
 
 def test_bm25_beir_cache_respects_tokenizer_and_max_len(tmp_path: Path, monkeypatch):

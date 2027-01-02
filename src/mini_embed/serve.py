@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from mini_embed.bundle import load_production_embedder
+from mini_embed.chunking import CHUNK_POLICIES, WINDOW_RADIUS, configure_chunking
 from mini_embed.log import setup_logging
 from mini_embed.pipeline import embed_query, index_note
 
@@ -30,6 +31,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     p_note.add_argument("--title", default="")
     p_note.add_argument("--body", default="")
+    p_note.add_argument("--chunk-policy", choices=list(CHUNK_POLICIES), default=None)
+    p_note.add_argument("--window-radius", type=int, default=None, help=f"default {WINDOW_RADIUS}")
 
     p_query = sub.add_parser(
         "embed-query",
@@ -42,6 +45,8 @@ def main(argv: list[str] | None = None) -> None:
     setup_logging(level=args.log_level)
     embedder, model_dir = load_production_embedder(args.model_dir, device=args.device)
     if args.cmd == "index-note":
+        if args.chunk_policy is not None or args.window_radius is not None:
+            configure_chunking(policy=args.chunk_policy, window_radius=args.window_radius)
         out = index_note(embedder, model_dir, args.title, args.body)
     else:
         out = embed_query(embedder, model_dir, args.text)
