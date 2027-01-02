@@ -82,6 +82,10 @@ Start from the Phase 1 recipe (learning rate `3e-4`, batch 64, 2 epochs, tempera
 
 Leave batch size and weight decay alone unless training is unstable. Skip longer training here, because the larger dataset in the next step already adds more training steps.
 
+### 2-data. Dataset v2 — new contrastive pairs (plan)
+
+Decision 2 January 2027: stop training on Wikipedia-made pairs (title→lead, first sentence→lead, title→every later chunk, chunk first sentence→chunk, rare title word→chunk). Those queries copy the positive, the title→every-chunk rows are noisy, and in-batch masking only hides identical positive text, so chunks of one article act as each other’s negatives. JEPA unlabeled chunks stay as they are. Full steps: [DATASET_V2.md](DATASET_V2.md). This depends on sentence-window chunking in [PR #5](https://github.com/Flit-PKM/mini_embed/pull/5) (open, not merged). Build ~100k passages first, train on the same harness, then decide whether to scale. Do not treat this as done until the code checklist in that notebook lands.
+
 ### 2b. Confirm on ~2M pairs
 
 Build a larger training set once, for example `data/phase2/`:

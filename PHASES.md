@@ -40,6 +40,7 @@ BEIR counts twice; rare is in-domain Wikipedia (not cross-topic). Encode ms and 
 | [REPORT_PHASE1.md](REPORT_PHASE1.md) | Phase 1 and Phase 1.1 results |
 | [REPORT_PHASE2.md](REPORT_PHASE2.md) | Phase 2 results (JEPA E1–E3, partial) |
 | [JEPA.md](JEPA.md) | Phase 2 JEPA pretrain spec (E1–E6) |
+| [DATASET_V2.md](DATASET_V2.md) | Dataset v2: new contrastive pairs (plan; depends on PR #5) |
 | [SCALE.md](SCALE.md) | Scale pipeline + prod-len256 eval |
 | [RUNBOOK.md](RUNBOOK.md) | All commands |
 | [ROADMAP.md](ROADMAP.md) | Plan from Phase 1.1 to the shipped model |
@@ -61,3 +62,5 @@ Finalist: **conv-w-sw** @ 0.469. Runs under `artifacts/phase2/conv-w-sw/`. LR-ch
 **JEPA pretrain comparison** is part of this phase on **conv-w-sw**. Spec + CLI: [JEPA.md](JEPA.md). `pretrain` writes a checkpoint that `train --init` loads; needs `train_chunks.jsonl` from `prepare` or `backfill-train-chunks`. Stage 2 is the current InfoNCE recipe (`queue_size` defaults to 0). Rank E1–E6 on the same `data/` @128 harness as Phase 1.1 (`eval --device cpu`, composite accuracy, BM25 on the scoreboard). **E2** (pretrain → FT) trails E1 (**0.459** vs **0.469**). **E3** (pretrain-only) is **0.006** on the same harness — not search-ready. See [REPORT_PHASE2.md](REPORT_PHASE2.md#results-e3-jepa-pretrain-only).
 
 Screening stays on `data/`. Confirmation on ~2M pairs, ternary, and inference tuning follow the roadmap.
+
+**Dataset v2** (plan, 2 January 2027): replace Wikipedia-made **train** pairs with generated + human search pairs. JEPA chunks stay as they are. Spec: [DATASET_V2.md](DATASET_V2.md). Depends on sentence-window chunking in [PR #5](https://github.com/Flit-PKM/mini_embed/pull/5).

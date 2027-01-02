@@ -15,6 +15,8 @@ One policy everywhere: **structural** (`CHUNK_POLICY` in `chunking.py`). Used by
 
 Manifest and eval harness: `chunk_policy`, `chunk_overlap`, `max_len`, `beir_index=structural_chunks`.
 
+Dataset v2 train pairs assume the sentence-window chunker from [PR #5](https://github.com/Flit-PKM/mini_embed/pull/5), not this structural packer. See [DATASET_V2.md](DATASET_V2.md).
+
 ## Legacy benchmarks
 
 Phase 1 / older `data/` dirs (sliding windows, truncated BEIR docs) are not comparable. Re-`prepare`, clear `data/*/eval_tokens/` and `bm25_beir_*.json`, retrain, and re-eval for a new baseline.
