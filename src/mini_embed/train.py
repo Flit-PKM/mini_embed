@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import math
 import random
 import subprocess
@@ -124,6 +126,16 @@ def beir_val_ndcg_mean(
                 torch.cuda.empty_cache()
 
 
+def pair_group_key(row: dict) -> str:
+    """Stable group label: `group`, then `group_id`, then `article`, else positive hash."""
+    for field in ("group", "group_id", "article"):
+        value = row.get(field)
+        if value is not None and str(value) != "":
+            return str(value)
+    digest = hashlib.sha256(str(row["positive"]).encode("utf-8")).hexdigest()
+    return f"pos:{digest}"
+
+
 class PairDataset(Dataset):
     def __init__(self, rows: list[dict], tokenizer: ByteBPE, max_len: int):
         key_ids: dict[str, int] = {}
@@ -131,13 +143,14 @@ class PairDataset(Dataset):
         n_rows = len(rows)
         for i, row in enumerate(rows, start=1):
             positive = row["positive"]
-            if positive not in key_ids:
-                key_ids[positive] = len(key_ids)
+            group = pair_group_key(row)
+            if group not in key_ids:
+                key_ids[group] = len(key_ids)
             self.pairs.append(
                 (
                     tokenizer.encode(row["query"], max_len=max_len),
                     tokenizer.encode(positive, max_len=max_len),
-                    key_ids[positive],
+                    key_ids[group],
                 )
             )
             log_progress(log, i, n_rows, 50000, "pretokenize pairs")
@@ -162,22 +175,55 @@ def collate(batch, max_len: int):
     )
 
 
+def count_masked_false_negatives(
+    pos_keys: torch.Tensor | None,
+    queue_keys: torch.Tensor | None = None,
+) -> int:
+    if pos_keys is None:
+        return 0
+    batch = pos_keys.size(0)
+    same = pos_keys[:, None] == pos_keys[None, :]
+    eye = torch.eye(batch, dtype=torch.bool, device=pos_keys.device)
+    n_masked = int((same & ~eye).sum().item())
+    if queue_keys is not None and queue_keys.numel() > 0:
+        n_masked += int((pos_keys[:, None] == queue_keys[None, :]).sum().item())
+    return n_masked
+
+
+def mask_false_negative_logits(
+    logits: torch.Tensor,
+    pos_keys: torch.Tensor,
+    batch: int,
+    queue_keys: torch.Tensor | None = None,
+) -> torch.Tensor:
+    fill = torch.finfo(logits.dtype).min
+    same = pos_keys[:, None] == pos_keys[None, :]
+    eye = torch.eye(batch, dtype=torch.bool, device=logits.device)
+    logits = logits.clone()
+    logits[:, :batch] = logits[:, :batch].masked_fill(same & ~eye, fill)
+    if queue_keys is not None and queue_keys.numel() > 0:
+        queued_same = pos_keys[:, None] == queue_keys[None, :]
+        logits[:, batch:] = logits[:, batch:].masked_fill(queued_same, fill)
+    return logits
+
+
 def info_nce(
     q: torch.Tensor,
     d: torch.Tensor,
     temperature: float = 0.05,
     queue: torch.Tensor | None = None,
     pos_keys: torch.Tensor | None = None,
+    queue_keys: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    docs = d if queue is None or queue.numel() == 0 else torch.cat([d, queue], dim=0)
+    has_queue = queue is not None and queue.numel() > 0
+    docs = torch.cat([d, queue], dim=0) if has_queue else d
     logits = q @ docs.T / temperature
     if pos_keys is not None:
-        batch = q.size(0)
-        same = pos_keys[:, None] == pos_keys[None, :]
-        eye = torch.eye(batch, dtype=torch.bool, device=q.device)
-        logits = logits.clone()
-        logits[:, :batch] = logits[:, :batch].masked_fill(
-            same & ~eye, torch.finfo(logits.dtype).min
+        logits = mask_false_negative_logits(
+            logits,
+            pos_keys,
+            q.size(0),
+            queue_keys if has_queue else None,
         )
     labels = torch.arange(q.size(0), device=q.device)
     return torch.nn.functional.cross_entropy(logits, labels)
@@ -263,8 +309,9 @@ def matryoshka_nce(
     temperature: float = 0.05,
     queue: torch.Tensor | None = None,
     pos_keys: torch.Tensor | None = None,
+    queue_keys: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    loss = info_nce(q, d, temperature, queue, pos_keys)
+    loss = info_nce(q, d, temperature, queue, pos_keys, queue_keys)
     n_terms = 1
     for dim in (64, 128):
         if q.size(1) <= dim:
@@ -272,7 +319,7 @@ def matryoshka_nce(
         q_pref = l2norm(q[:, :dim])
         d_pref = l2norm(d[:, :dim])
         queue_pref = None if queue is None or queue.numel() == 0 else l2norm(queue[:, :dim])
-        loss = loss + info_nce(q_pref, d_pref, temperature, queue_pref, pos_keys)
+        loss = loss + info_nce(q_pref, d_pref, temperature, queue_pref, pos_keys, queue_keys)
         n_terms += 1
     return loss / n_terms
 
@@ -281,6 +328,7 @@ class NegQueue:
     def __init__(self, size: int, dim: int, device: str):
         self.size = max(size, 0)
         self.buf = torch.zeros(self.size, dim, device=device)
+        self.keys = torch.full((self.size,), -1, dtype=torch.long, device=device)
         self.ptr = 0
         self.filled = 0
 
@@ -289,23 +337,39 @@ class NegQueue:
             return None
         return self.buf[: self.filled]
 
-    def enqueue(self, docs: torch.Tensor) -> None:
+    def get_keys(self) -> torch.Tensor | None:
+        if self.filled == 0:
+            return None
+        return self.keys[: self.filled]
+
+    def _ring_assign(self, buf: torch.Tensor, values: torch.Tensor) -> None:
+        n = values.size(0)
+        if n >= self.size:
+            buf.copy_(values[-self.size :])
+            return
+        end = self.ptr + n
+        if end <= self.size:
+            buf[self.ptr : end] = values
+        else:
+            first = self.size - self.ptr
+            buf[self.ptr :] = values[:first]
+            buf[: n - first] = values[first:]
+
+    def enqueue(self, docs: torch.Tensor, keys: torch.Tensor | None = None) -> None:
         if self.size == 0:
             return
         docs = docs.detach()
         n = docs.size(0)
+        if keys is None:
+            keys = torch.full((n,), -1, dtype=torch.long, device=docs.device)
+        else:
+            keys = keys.detach().to(device=self.keys.device, dtype=torch.long)
+        self._ring_assign(self.buf, docs)
+        self._ring_assign(self.keys, keys)
         if n >= self.size:
-            self.buf.copy_(docs[-self.size :])
             self.ptr = 0
             self.filled = self.size
             return
-        end = self.ptr + n
-        if end <= self.size:
-            self.buf[self.ptr : end] = docs
-        else:
-            first = self.size - self.ptr
-            self.buf[self.ptr :] = docs[:first]
-            self.buf[: n - first] = docs[first:]
         self.ptr = (self.ptr + n) % self.size
         self.filled = min(self.size, self.filled + n)
 
@@ -381,17 +445,19 @@ def smoke_train(
         mask = torch.ones(bsz, seq, device=device, dtype=torch.long)
         opt.zero_grad(set_to_none=True)
         queued = queue.get()
+        queued_keys = queue.get_keys()
         if cfg.sparse:
             q, q_sparse = model.encode_sparse(ids, mask, role="query")
             d, d_sparse = model.encode_sparse(ids, mask, role="doc")
             queued_sparse = None if sparse_queue is None else sparse_queue.get()
-            loss = nce(q, d, 0.05, queued, None) + info_nce(
-                q_sparse, d_sparse, 0.05, queued_sparse, None
+            queued_sparse_keys = None if sparse_queue is None else sparse_queue.get_keys()
+            loss = nce(q, d, 0.05, queued, None, queued_keys) + info_nce(
+                q_sparse, d_sparse, 0.05, queued_sparse, None, queued_sparse_keys
             )
         else:
             q = model(ids, mask, role="query")
             d = model(ids, mask, role="doc")
-            loss = nce(q, d, 0.05, queued, None)
+            loss = nce(q, d, 0.05, queued, None, queued_keys)
         if not torch.isfinite(loss):
             raise RuntimeError(f"smoke loss not finite: {loss.item()}")
         loss.backward()
@@ -466,13 +532,22 @@ def _restore_rng(state: dict) -> None:
 def _queue_state(queue: NegQueue | None) -> dict | None:
     if queue is None:
         return None
-    return {"buf": queue.buf.detach().cpu(), "ptr": queue.ptr, "filled": queue.filled}
+    return {
+        "buf": queue.buf.detach().cpu(),
+        "keys": queue.keys.detach().cpu(),
+        "ptr": queue.ptr,
+        "filled": queue.filled,
+    }
 
 
 def _load_queue(queue: NegQueue | None, state: dict | None) -> None:
     if queue is None or not state:
         return
     queue.buf.copy_(state["buf"].to(device=queue.buf.device, dtype=queue.buf.dtype))
+    if state.get("keys") is not None:
+        queue.keys.copy_(state["keys"].to(device=queue.keys.device, dtype=queue.keys.dtype))
+    else:
+        queue.keys.fill_(-1)
     queue.ptr = int(state["ptr"])
     queue.filled = int(state["filled"])
 
@@ -863,31 +938,50 @@ def train(
                         model, micro_list, temperature, pos_keys, nce, cfg
                     )
                 d = None
+                queued_keys = None
             else:
                 q_ids, q_mask, d_ids, d_mask, pos_keys = dev_batch
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", enabled=device == "cuda"):
                     queued = queue.get()
+                    queued_keys = queue.get_keys()
                     if cfg.sparse:
                         q, q_sparse = model.encode_sparse(q_ids, q_mask, role="query")
                         d, d_sparse = model.encode_sparse(d_ids, d_mask, role="doc")
                         queued_sparse = None if sparse_queue is None else sparse_queue.get()
-                        loss = nce(q, d, temperature, queued, pos_keys) + info_nce(
-                            q_sparse, d_sparse, temperature, queued_sparse, pos_keys
+                        queued_sparse_keys = (
+                            None if sparse_queue is None else sparse_queue.get_keys()
+                        )
+                        loss = nce(
+                            q, d, temperature, queued, pos_keys, queued_keys
+                        ) + info_nce(
+                            q_sparse,
+                            d_sparse,
+                            temperature,
+                            queued_sparse,
+                            pos_keys,
+                            queued_sparse_keys,
                         )
                     else:
                         q = model(q_ids, q_mask, role="query")
                         d = model(d_ids, d_mask, role="doc")
-                        loss = nce(q, d, temperature, queued, pos_keys)
+                        loss = nce(q, d, temperature, queued, pos_keys, queued_keys)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt)
             scaler.update()
+            if log.isEnabledFor(logging.DEBUG):
+                log.debug(
+                    "step=%s masked_false_negatives=%s",
+                    step,
+                    count_masked_false_negatives(pos_keys, queued_keys),
+                )
+            # Enqueue after the loss so this step's docs are not also queue negatives.
             if not gradcache and not cfg.sparse and queue_size > 0:
-                queue.enqueue(d)
+                queue.enqueue(d, pos_keys)
             if sparse_queue is not None and not gradcache:
-                sparse_queue.enqueue(d_sparse)
+                sparse_queue.enqueue(d_sparse, pos_keys)
             mem_gb = None
             if step % 50 == 0:
                 mem = ""

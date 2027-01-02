@@ -73,7 +73,7 @@ uv run python -m mini_embed train --stage float --init artifacts/phase2/<finalis
 
 Starting point for stage 2: shorter schedule and/or lower LR than the Phase 1 recipe (`3e-4`, batch 64, 2 epochs). Exact values wait on a run.
 
-`queue_size` on `train` **defaults to 0**. The Phase 1 `float-queue` row scored **0.308** and was dropped ([REPORT_PHASE1.md](REPORT_PHASE1.md), [ROADMAP.md](ROADMAP.md)). Stage 2 is **InfoNCE**; the negative queue stays optional (`--queue-size`).
+`queue_size` on `train` **defaults to 0**. The Phase 1 `float-queue` row scored **0.308** and was dropped ([REPORT_PHASE1.md](REPORT_PHASE1.md), [ROADMAP.md](ROADMAP.md)). Stage 2 is **InfoNCE**; the negative queue stays optional (`--queue-size`). Passages that share a group id with the query’s positive are not used as negatives, in the batch or in the queue. Wikipedia rows take that id from `article`; other rows can set `group`. If no id is present, identical positive text still shares a group.
 
 Also allow a **pretrain-only** eval: skip stage 2, run the existing `eval` on the JEPA context encoder, and see whether cosine search still needs the contrastive pass.
 
