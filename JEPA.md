@@ -73,7 +73,7 @@ uv run python -m mini_embed train --stage float --init artifacts/phase2/<finalis
 
 Starting point for stage 2: shorter schedule and/or lower LR than the Phase 1 recipe (`3e-4`, batch 64, 2 epochs). Exact values wait on a run.
 
-`queue_size` on `train` **defaults to 0**. The Phase 1 `float-queue` row scored **0.308** and was dropped ([REPORT_PHASE1.md](REPORT_PHASE1.md), [ROADMAP.md](ROADMAP.md)). Stage 2 is **InfoNCE**; the negative queue stays optional (`--queue-size`).
+`queue_size` on `train` **defaults to 0**. The Phase 1 `float-queue` row scored **0.308** and was dropped ([REPORT_PHASE1.md](REPORT_PHASE1.md), [ROADMAP.md](ROADMAP.md)). Stage 2 is **InfoNCE**; the negative queue stays optional (`--queue-size`). Passages that share a group id with the query’s positive are not used as negatives, in the batch or in the queue. Wikipedia rows take that id from `article`; other rows can set `group`. If no id is present, identical positive text still shares a group. GradCache uses that same masked loss.
 
 Also allow a **pretrain-only** eval: skip stage 2, run the existing `eval` on the JEPA context encoder, and see whether cosine search still needs the contrastive pass.
 
@@ -201,7 +201,7 @@ Reversing the order of contrastive batches likely does little when data is shuff
 
 **Pair-training batch and weight averaging** (both the baseline and this model’s pair-training stage), before 2b:
 
-- **GradCache** (https://arxiv.org/abs/2101.06983): contrastive batch size sets how many wrong answers each step sees. GradCache runs a large batch (for example 512) as small chunks that fit in 8 GB, with the loss still over the whole batch. Screen batch 64 vs a large GradCache batch on `data/`.
+- **GradCache** (https://arxiv.org/abs/2101.06983): contrastive batch size sets how many wrong answers each step sees. GradCache runs a large batch (for example 512) as small chunks that fit in 8 GB, with the loss still over the whole batch. The same group masking applies, and the negative queue can be on at the same time. Screen batch 64 vs a large GradCache batch on `data/`.
 - **Checkpoint averaging / model soups** (https://arxiv.org/abs/2203.05482): average the last few checkpoints or different-seed runs. Free at search time; often helps unfamiliar data; less tied to the Wikipedia save rule.
 - **Merge across data groups:** fine-tune copies from one shared base, then average. Every copy must start from that same checkpoint. For this model, the JEPA checkpoint is the natural base. If sources pull weights apart, plain averaging blurs; task arithmetic (https://arxiv.org/abs/2212.04089) and TIES-merging (https://arxiv.org/abs/2306.01708) handle that. Screen mixed training vs 2–3 group fine-tunes from the same base, then decide mixing vs merging for 2b.
 

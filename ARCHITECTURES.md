@@ -337,7 +337,7 @@ These don’t change the wiring; they change **how the model is taught**.
 
 **Why:** Rich negatives without fitting a giant batch in GPU memory.
 
-**How:** After each step, enqueue document vectors; dequeue for contrast against new queries. **float-queue** scored poorly in Phase 1 (accuracy 0.308).
+**How:** After each step, enqueue document vectors; dequeue for contrast against new queries. Queued passages that share the query’s group id are skipped as negatives. **float-queue** scored poorly in Phase 1 (accuracy 0.308).
 
 ### **float-no-rare**
 
