@@ -37,6 +37,8 @@ uv run python -m mini_embed prepare --max-articles 200000 --max-len 256 --out da
 
 Train and eval must use the same `--data`.
 
+Dataset v2 (new contrastive pairs) is a **plan**, not a command yet: [DATASET_V2.md](DATASET_V2.md). It depends on [PR #5](https://github.com/Flit-PKM/mini_embed/pull/5).
+
 ## Train — Phase 1 (full grid)
 
 One script trains all single-flag runs on `data/` (**2 epochs**, **AdamW** `wd=0.01`, weighted val checkpoint on title+rare):

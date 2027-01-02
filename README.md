@@ -40,7 +40,7 @@ Phase 1 and Phase 1.1 are **trained and eval’d** on `data/` @128. Rankings: [R
 
 **Next**
 
-- **Phase 2** — **2a–2d** on **conv-w-sw**; default **2b** is E1-style train on ~2M pairs unless a revised JEPA beats E1 on screening ([ROADMAP.md](ROADMAP.md)).
+- **Phase 2** — **2a–2d** on **conv-w-sw**; default **2b** is E1-style train on ~2M pairs unless a revised JEPA beats E1 on screening ([ROADMAP.md](ROADMAP.md)). New contrastive pairs (drop Wikipedia-made train queries): [DATASET_V2.md](DATASET_V2.md).
 - **Scale** the locked winner on ~4–5M pairs ([SCALE.md](SCALE.md)), then export and ship it.
 
 **Not the focus of this page**
@@ -70,6 +70,7 @@ Phase 1 and Phase 1.1 are **trained and eval’d** on `data/` @128. Rankings: [R
 | [REPORT_PHASE1.md](REPORT_PHASE1.md) | Phase 1 and Phase 1.1 results |
 | [REPORT_PHASE2.md](REPORT_PHASE2.md) | Phase 2 results (partial) |
 | [JEPA.md](JEPA.md) | Phase 2 JEPA pretrain spec |
+| [DATASET_V2.md](DATASET_V2.md) | Plan for new contrastive train pairs (depends on PR #5) |
 | [SCALE.md](SCALE.md) | Prod-length harness |
 | [RUNBOOK.md](RUNBOOK.md) | Commands |
 | [ROADMAP.md](ROADMAP.md) | Plan to the shipped model |
